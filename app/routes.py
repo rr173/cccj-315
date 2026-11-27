@@ -337,4 +337,168 @@ def list_events(
     return service.events(limit=limit)
 
 
+# ------------------------------------------------------------------ shifts
+
+
+@router.post(
+    "/shifts",
+    response_model=models.ShiftOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["shifts"],
+)
+def create_shift(
+    payload: models.ShiftCreate,
+    service: SchedulingService = Depends(get_service),
+) -> models.ShiftOut:
+    return service.create_shift(payload)
+
+
+@router.get("/shifts", response_model=list[models.ShiftOut], tags=["shifts"])
+def list_shifts(service: SchedulingService = Depends(get_service)) -> list[models.ShiftOut]:
+    return service.list_shifts()
+
+
+@router.get("/shifts/{shift_id}", response_model=models.ShiftOut, tags=["shifts"])
+def get_shift(
+    shift_id: int, service: SchedulingService = Depends(get_service)
+) -> models.ShiftOut:
+    return service.get_shift(shift_id)
+
+
+@router.post("/shifts/{shift_id}/open", response_model=models.ShiftOut, tags=["shifts"])
+def open_shift(
+    shift_id: int, service: SchedulingService = Depends(get_service)
+) -> models.ShiftOut:
+    return service.open_shift(shift_id)
+
+
+@router.post(
+    "/shifts/{shift_id}/advance", response_model=models.ShiftOut, tags=["shifts"]
+)
+def advance_shift(
+    shift_id: int,
+    payload: models.ShiftAdvanceIn | None = None,
+    service: SchedulingService = Depends(get_service),
+) -> models.ShiftOut:
+    return service.advance_shift(shift_id, payload.to_slot if payload else None)
+
+
+@router.get(
+    "/shifts/{shift_id}/schedule",
+    response_model=models.ShiftScheduleOut,
+    tags=["shifts"],
+)
+def get_schedule(
+    shift_id: int, service: SchedulingService = Depends(get_service)
+) -> models.ShiftScheduleOut:
+    return service.get_schedule(shift_id)
+
+
+@router.post(
+    "/shifts/{shift_id}/workstations",
+    response_model=models.WorkstationOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["shifts"],
+)
+def enrol_workstation(
+    shift_id: int,
+    payload: models.WorkstationEnrolIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.WorkstationOut:
+    return service.enrol_workstation(shift_id, payload)
+
+
+@router.get(
+    "/shifts/{shift_id}/workstations",
+    response_model=list[models.WorkstationOut],
+    tags=["shifts"],
+)
+def list_workstations(
+    shift_id: int, service: SchedulingService = Depends(get_service)
+) -> list[models.WorkstationOut]:
+    return service.list_workstations(shift_id)
+
+
+@router.patch(
+    "/shifts/{shift_id}/workstations/{workstation_id}",
+    response_model=models.WorkstationOut,
+    tags=["shifts"],
+)
+def update_workstation_calendar(
+    shift_id: int,
+    workstation_id: int,
+    payload: models.WorkstationCalendarIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.WorkstationOut:
+    return service.update_workstation_calendar(shift_id, workstation_id, payload)
+
+
+@router.post(
+    "/shifts/{shift_id}/reservations",
+    response_model=models.ReservationOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["reservations"],
+)
+def create_reservation(
+    shift_id: int,
+    payload: models.ReservationCreate,
+    service: SchedulingService = Depends(get_service),
+) -> models.ReservationOut:
+    return service.create_reservation(shift_id, payload)
+
+
+@router.get(
+    "/shifts/{shift_id}/reservations",
+    response_model=list[models.ReservationOut],
+    tags=["reservations"],
+)
+def list_shift_reservations(
+    shift_id: int,
+    batch_id: int | None = None,
+    status_filter: Literal[
+        "confirmed", "claimed", "fulfilled", "missed", "timed_out", "released"
+    ]
+    | None = Query(default=None, alias="status"),
+    service: SchedulingService = Depends(get_service),
+) -> list[models.ReservationOut]:
+    return service.list_reservations(
+        shift_id=shift_id, batch_id=batch_id, status=status_filter
+    )
+
+
+@router.get(
+    "/reservations/{reservation_id}",
+    response_model=models.ReservationOut,
+    tags=["reservations"],
+)
+def get_reservation(
+    reservation_id: int, service: SchedulingService = Depends(get_service)
+) -> models.ReservationOut:
+    return service.get_reservation(reservation_id)
+
+
+@router.post(
+    "/reservations/{reservation_id}/claim",
+    response_model=models.DispatchOut,
+    tags=["reservations"],
+)
+def claim_reservation(
+    reservation_id: int,
+    payload: models.ReservationClaimIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.DispatchOut:
+    return service.claim_reservation(reservation_id, payload.workstation)
+
+
+@router.get(
+    "/batches/{batch_id}/reservation",
+    response_model=models.ReservationOut,
+    tags=["reservations"],
+)
+def get_batch_reservation(
+    batch_id: int, service: SchedulingService = Depends(get_service)
+) -> models.ReservationOut:
+    return service.get_batch_reservation(batch_id)
+
+
 __all__ = ["router"]

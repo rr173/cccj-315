@@ -272,3 +272,92 @@ CREATE TABLE IF NOT EXISTS frame_work (
     batch_id    INTEGER NOT NULL REFERENCES batches(id),
     updated_at  TEXT    NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Capacity reservations ("booking workstations for the next shift").
+--
+-- A *shift* is one upcoming work period of at most 16 half-hour slots.  Only
+-- one shift is planned at a time.  While a shift is in `planning` the
+-- scheduler enrols workstations (capability tags + open slots) and producers
+-- reserve capacity for pending batches; every confirmed reservation gets a
+-- concrete (workstation, start slot) placement and all placements must stay
+-- simultaneously feasible.  Opening the shift locks placements; the shift
+-- then runs on a server-side monotonically advancing slot counter.
+-- status:
+--   planning - accepting workstations / reservations / calendar changes
+--   open     - placements locked; slots advance; claims and receipts live
+--   closed   - all slots consumed; terminal
+CREATE TABLE IF NOT EXISTS shifts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    slot_count   INTEGER NOT NULL CHECK (slot_count BETWEEN 1 AND 16),
+    status       TEXT    NOT NULL,
+    current_slot INTEGER NOT NULL DEFAULT 0 CHECK (current_slot >= 0),
+    created_at   TEXT    NOT NULL,
+    opened_at    TEXT,
+    closed_at    TEXT,
+    CHECK (status IN ('planning', 'open', 'closed'))
+);
+
+-- At most one live (planning or open) shift at any time.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_shifts_live
+    ON shifts((1)) WHERE status IN ('planning', 'open');
+
+-- A workstation enrolled into one shift's schedule.  `capabilities` and
+-- `open_slots` are JSON arrays (tag strings, resp. slot indices).  From
+-- enrolment until the shift closes the workstation name is blocked from
+-- ordinary claims.
+CREATE TABLE IF NOT EXISTS shift_workstations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id     INTEGER NOT NULL REFERENCES shifts(id),
+    name         TEXT    NOT NULL,
+    capabilities TEXT    NOT NULL,
+    open_slots   TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    UNIQUE (shift_id, name)
+);
+
+-- One capacity reservation for one pending batch.  The batch must fit
+-- `slot_count` consecutive slots inside [window_start, window_end) on a
+-- single workstation whose capabilities cover `required_caps` and whose
+-- calendar opens those slots; placements on one workstation never overlap.
+-- (workstation_id, start_slot) is the current placement: recomputed while
+-- the shift is planned, frozen when it opens.
+-- status:
+--   confirmed - guarantee holds; not (yet) claimed
+--   claimed   - the workstation picked the batch up at its start slot
+--   fulfilled - a receipt was accepted before the reserved end slot began
+--   missed    - never claimed at its start slot
+--   timed_out - claimed but no receipt before the reserved end slot began
+--   released  - the batch lost its last active demand before being claimed
+CREATE TABLE IF NOT EXISTS reservations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    shift_id        INTEGER NOT NULL REFERENCES shifts(id),
+    batch_id        INTEGER NOT NULL REFERENCES batches(id),
+    window_start    INTEGER NOT NULL CHECK (window_start >= 0),
+    window_end      INTEGER NOT NULL,
+    slot_count      INTEGER NOT NULL CHECK (slot_count >= 1),
+    required_caps   TEXT    NOT NULL,
+    workstation_id  INTEGER REFERENCES shift_workstations(id),
+    start_slot      INTEGER,
+    status          TEXT    NOT NULL,
+    dispatch_id     INTEGER REFERENCES dispatches(id),
+    attempt_id      INTEGER REFERENCES attempts(id),
+    receipt_id      INTEGER REFERENCES receipts(id),
+    claimed_at_slot INTEGER,
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    CHECK (status IN
+        ('confirmed', 'claimed', 'fulfilled', 'missed', 'timed_out', 'released')),
+    CHECK (window_end > window_start),
+    CHECK (slot_count <= window_end - window_start)
+);
+
+-- A batch has at most one live reservation.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_reservations_live_per_batch
+    ON reservations(batch_id) WHERE status IN ('confirmed', 'claimed');
+
+CREATE INDEX IF NOT EXISTS idx_reservations_shift
+    ON reservations(shift_id, status);
+CREATE INDEX IF NOT EXISTS idx_reservations_batch
+    ON reservations(batch_id);

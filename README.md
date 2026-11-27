@@ -42,6 +42,9 @@ pytest
 | result | 被接受的帧结果，可被后来的申请**免费复用** |
 | delivery | 请求项目确认领取后生成的交付记录 |
 | charge | 每个承担项目一条的计费台账，含来源（dispatch / receipt） |
+| shift | 一个待排班次：最多 16 个半小时时隙，全工作室**同时只排一个班** |
+| workstation | 排班员登记进班次的工位（能力标签 + 开放时隙日历） |
+| reservation | 制片为一个待派发批次预订的容量保证（窗口 + 能力 + 连续格数） |
 
 渲染设置若写成 JSON 对象/数组，会先规范化（键排序、去空白）再参与标识，
 因此 `{"a":1,"b":2}` 与 `{"b":2,"a":1}` 是同一帧。
@@ -91,6 +94,51 @@ pytest
 之后的新申请不会再用它；尚未确认且未取消的 `ready` 需求回到 `waiting` 并
 挂到新 batch；**已交付的结果和此前的费用保持不变**，旧结果不可被重新接受。
 
+## 容量预约（班次 / 工位 / 预订）
+
+制片在交片前可为关键批次预订**下一班**的工位容量。一个班次（shift）最多
+16 个半小时时隙，全工作室同时只排一个班（`planning` 或 `open` 只允许存在
+一个，数据库唯一索引兜底）。
+
+**排班（planning）**：排班员登记工位的能力标签与开放时隙
+（`POST /shifts/{id}/workstations`）；已有活跃尝试（`dispatched`）的工位
+不能加入。制片为**仍有有效需求的待派发批次**（`queued / failed`）提交预约：
+起止窗口、所需能力、连续占用格数。确认前服务会对**本次请求 + 全部已确认
+预约**做一次联立排程：每项落在**一个**能力合格、日历覆盖的工位上连续执行，
+同一工位互不重叠。排不出来则整体拒绝（409），不改变任何既有安排；排出来
+则写入具体（工位, 起始格）——未开班前重排可以换位置，但任何日历变更
+（`PATCH .../workstations/{id}`）若会破坏已确认保证同样整体拒绝并回滚。
+同一批次最多一个有效预约（`confirmed / claimed`）。
+
+**开班（open）**：`POST /shifts/{id}/open` 锁定工位与时段，之后不能再登记
+工位、改日历或新预约。班次按**服务端单调推进**的时隙运行
+（`POST /shifts/{id}/advance`，可选 `to_slot`，只进不退；推进到最后
+一格自动收班 `closed`）。
+
+**领取与兑现**：工位只能在预约的**起始格**由被排定的工位本人领取
+（`POST /reservations/{id}/claim`），产生普通 dispatch（冻结承担集合、
+费用与交付规则完全沿用现有逻辑）。自工位登记进班次到班次结束，普通领取
+（`POST /worker/claims`）不能占用该工位、任何普通派发也抢不走已预约批次；
+预约产生的 dispatch 不接受其他工位加入。预约状态机：
+
+- `confirmed` → 起始格被领取 → `claimed`；
+- `claimed` 在**预订结束格开始前**回执被接受 → `fulfilled`（成功计费 /
+  明确失败不计费，批次回到普通调度）；
+- 起始格已过仍未领取 → `missed`；
+- 到结束格仍无回执 → `timed_out`：派发作废、尝试关闭，**迟到回执一律
+  409，不会计费**；
+- 未领取前批次失去最后一个有效需求 → `released`（已开始的任务不因需求
+  取消而提前解占）。
+
+错过、超时或明确失败后，仍有需求的批次回到普通调度，**不自动重订**。
+所有状态（含班次当前时隙、已确认预约、进行中的派发）都落在 SQLite，
+服务重启不丢失。
+
+**查询**：`GET /shifts/{id}/schedule` 一览排定工位、时段与兑现情况；
+`GET /shifts/{id}/reservations`（可按 `status` / `batch_id` 过滤）、
+`GET /reservations/{id}`、`GET /batches/{id}/reservation` 查单个批次的
+有效预约。
+
 **查询**：
 
 | 接口 | 用途 |
@@ -125,6 +173,21 @@ GET  /api/v1/projects/{id}/missing           尚缺帧
 GET  /api/v1/projects/{id}/received          已收结果
 GET  /api/v1/projects/{id}/charges           已计费用与来源
 GET  /api/v1/health                          健康检查
+
+POST /api/v1/shifts                          新建班次 {slot_count<=16}（同时只排一个）
+GET  /api/v1/shifts                          班次列表
+GET  /api/v1/shifts/{id}                     班次详情（状态、当前时隙）
+POST /api/v1/shifts/{id}/open                开班（锁定工位与时段）
+POST /api/v1/shifts/{id}/advance             单调推进时隙 {to_slot?}（到末格自动收班）
+GET  /api/v1/shifts/{id}/schedule            排班总览（工位、时段、兑现状态）
+POST /api/v1/shifts/{id}/workstations        登记工位 {name, capabilities, open_slots}
+GET  /api/v1/shifts/{id}/workstations        工位列表
+PATCH /api/v1/shifts/{id}/workstations/{id}  开班前修改开放时隙（破坏保证则 409 回滚）
+POST /api/v1/shifts/{id}/reservations        预约 {batch_id, 窗口, 能力, 连续格数}
+GET  /api/v1/shifts/{id}/reservations        预约列表（status / batch_id 过滤）
+GET  /api/v1/reservations/{id}               预约详情（工位、时段、兑现）
+POST /api/v1/reservations/{id}/claim         工位在起始格领取 {workstation}
+GET  /api/v1/batches/{id}/reservation        该批次的有效预约（无则 404）
 ```
 
 错误统一为 `{"error": {"code", "message", "details"}}`。
@@ -132,14 +195,19 @@ GET  /api/v1/health                          健康检查
 ## 并发与不变量
 
 - 单连接 + 应用级锁 + `BEGIN IMMEDIATE`：所有状态变更串行化，读取也走同一
-  事务封装，避免读到中间状态。
+  事务封装，避免读到中间状态。预约确认 / 日历变更里的联立排程在同一事务内
+  求解并落库，不可行则整体回滚，因此不会出现双占或半生效的安排。
 - 数据库层面兜底：每帧一个活结果、每 dispatch 一条成功回执、
-  每项目每帧一个有效需求、每 (dispatch, project) 一条计费。
-- 并发领取不会拿到同一个 batch；并发回执只会记一次账。
+  每项目每帧一个有效需求、每 (dispatch, project) 一条计费、
+  每批次一个有效预约、同时最多一个未收班的班次。
+- 并发领取不会拿到同一个 batch；并发回执只会记一次账；推进时隙与回执竞争
+  时，回执先到则正常计费，时隙先到则尝试过期、迟到回执 409 不计费。
 
 ## 测试
 
 ```
-pytest            # 39 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
-                  # 幂等重送、作废、免费复用、查询、并发竞争
+pytest            # 75 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
+                  # 幂等重送、作废、免费复用、查询、并发竞争、
+                  # 班次/工位/预约全生命周期、排程可行性、错过/超时/释放、
+                  # 重启持久化、预约与推进/回执并发
 ```

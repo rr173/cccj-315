@@ -577,6 +577,10 @@ class SchedulingService:
                 ).fetchone()
                 if batch is not None and batch["status"] in ("queued", "failed"):
                     batch_cancelled = self._normalise_empty_batch(conn, batch_id, at)
+                # An unclaimed reservation lives only as long as the batch
+                # still has an active demand; a started task is never
+                # released early by cancellations.
+                self._release_orphaned_reservation(conn, batch_id, at)
 
             # A running dispatch is deliberately left alone: its frozen payer
             # set and any accepted charge survive the cancellation.
@@ -700,76 +704,118 @@ class SchedulingService:
 
     # ---------------------------------------------------------------- worker
 
+    def _claimable_demands(
+        self, conn: sqlite3.Connection, batch_id: int
+    ) -> list[sqlite3.Row]:
+        # Demands that already went through a failed dispatch stay
+        # `claimed`; they are picked up again here (with a fresh payer
+        # snapshot) instead of being re-enqueued as requests.
+        return conn.execute(
+            "SELECT * FROM demands WHERE batch_id = ?"
+            " AND (status = 'waiting'"
+            "      OR (status = 'claimed' AND dispatch_id IS NULL))"
+            " ORDER BY project_id, id",
+            (batch_id,),
+        ).fetchall()
+
+    def _create_dispatch(
+        self, conn: sqlite3.Connection, batch: sqlite3.Row, worker: str, at: str
+    ) -> tuple[int, int, int]:
+        """Create one dispatch generation for a batch and freeze its payers."""
+        waiting = self._claimable_demands(conn, batch["id"])
+        attempt_no = batch["attempt_seq"] + 1
+        cur = conn.execute(
+            "INSERT INTO dispatches"
+            " (batch_id, attempt_no, status, created_at)"
+            " VALUES (?, ?, 'active', ?)",
+            (batch["id"], attempt_no, at),
+        )
+        dispatch_id = int(cur.lastrowid)
+        conn.execute(
+            "UPDATE batches SET status = 'running', attempt_seq = ?,"
+            " updated_at = ? WHERE id = ?",
+            (attempt_no, at, batch["id"]),
+        )
+        for demand in waiting:
+            conn.execute(
+                "INSERT INTO dispatch_payers"
+                " (dispatch_id, project_id, demand_id, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (dispatch_id, demand["project_id"], demand["id"], at),
+            )
+            conn.execute(
+                "UPDATE demands SET status = 'claimed', dispatch_id = ?,"
+                " updated_at = ? WHERE id = ?",
+                (dispatch_id, at, demand["id"]),
+            )
+        cur = conn.execute(
+            "INSERT INTO attempts"
+            " (batch_id, dispatch_id, worker, status, created_at, updated_at)"
+            " VALUES (?, ?, ?, 'dispatched', ?, ?)",
+            (batch["id"], dispatch_id, worker, at, at),
+        )
+        attempt_id = int(cur.lastrowid)
+        _event(
+            conn,
+            "dispatch",
+            dispatch_id,
+            "claimed",
+            {
+                "batch_id": batch["id"],
+                "attempt_no": attempt_no,
+                "worker": worker,
+                "attempt_id": attempt_id,
+                "payers": [d["project_id"] for d in waiting],
+            },
+            at,
+        )
+        return dispatch_id, attempt_id, attempt_no
+
     def claim(self, worker: str) -> models.DispatchOut | None:
         with self.db.transaction() as conn:
+            # A workstation enrolled in a live shift is reserved for it from
+            # enrolment until the shift closes: ordinary dispatches must not
+            # occupy it.
+            enrolled = conn.execute(
+                "SELECT s.id AS shift_id, s.status AS shift_status"
+                " FROM shift_workstations sw"
+                " JOIN shifts s ON s.id = sw.shift_id"
+                " WHERE sw.name = ? AND s.status IN ('planning','open')",
+                (worker,),
+            ).fetchone()
+            if enrolled is not None:
+                raise conflict(
+                    "workstation_reserved",
+                    "this workstation is enrolled in a shift and cannot take"
+                    " ordinary dispatches",
+                    worker=worker,
+                    shift_id=enrolled["shift_id"],
+                    shift_status=enrolled["shift_status"],
+                )
             while True:
                 at = _now()
+                # Batches with a live reservation are protected: they may only
+                # be dispatched through the reservation claim, never through an
+                # ordinary claim.
                 batch = conn.execute(
-                    "SELECT * FROM batches WHERE status IN ('queued','failed')"
-                    " ORDER BY id LIMIT 1"
+                    "SELECT b.* FROM batches b"
+                    " WHERE b.status IN ('queued','failed')"
+                    " AND NOT EXISTS ("
+                    "     SELECT 1 FROM reservations r"
+                    "     WHERE r.batch_id = b.id"
+                    "     AND r.status IN ('confirmed','claimed'))"
+                    " ORDER BY b.id LIMIT 1"
                 ).fetchone()
                 if batch is None:
                     return None
 
-                # Demands that already went through a failed dispatch stay
-                # `claimed`; they are picked up again here (with a fresh
-                # payer snapshot) instead of being re-enqueued as requests.
-                waiting = conn.execute(
-                    "SELECT * FROM demands WHERE batch_id = ?"
-                    " AND (status = 'waiting'"
-                    "      OR (status = 'claimed' AND dispatch_id IS NULL))"
-                    " ORDER BY project_id, id",
-                    (batch["id"],),
-                ).fetchall()
+                waiting = self._claimable_demands(conn, batch["id"])
                 if not waiting:
                     self._normalise_empty_batch(conn, batch["id"], at)
                     continue
 
-                attempt_no = batch["attempt_seq"] + 1
-                cur = conn.execute(
-                    "INSERT INTO dispatches"
-                    " (batch_id, attempt_no, status, created_at)"
-                    " VALUES (?, ?, 'active', ?)",
-                    (batch["id"], attempt_no, at),
-                )
-                dispatch_id = int(cur.lastrowid)
-                conn.execute(
-                    "UPDATE batches SET status = 'running', attempt_seq = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    (attempt_no, at, batch["id"]),
-                )
-                for demand in waiting:
-                    conn.execute(
-                        "INSERT INTO dispatch_payers"
-                        " (dispatch_id, project_id, demand_id, created_at)"
-                        " VALUES (?, ?, ?, ?)",
-                        (dispatch_id, demand["project_id"], demand["id"], at),
-                    )
-                    conn.execute(
-                        "UPDATE demands SET status = 'claimed', dispatch_id = ?,"
-                        " updated_at = ? WHERE id = ?",
-                        (dispatch_id, at, demand["id"]),
-                    )
-                cur = conn.execute(
-                    "INSERT INTO attempts"
-                    " (batch_id, dispatch_id, worker, status, created_at, updated_at)"
-                    " VALUES (?, ?, ?, 'dispatched', ?, ?)",
-                    (batch["id"], dispatch_id, worker, at, at),
-                )
-                attempt_id = int(cur.lastrowid)
-                _event(
-                    conn,
-                    "dispatch",
-                    dispatch_id,
-                    "claimed",
-                    {
-                        "batch_id": batch["id"],
-                        "attempt_no": attempt_no,
-                        "worker": worker,
-                        "attempt_id": attempt_id,
-                        "payers": [d["project_id"] for d in waiting],
-                    },
-                    at,
+                dispatch_id, attempt_id, attempt_no = self._create_dispatch(
+                    conn, batch, worker, at
                 )
                 return self._dispatch_out(
                     conn, batch, dispatch_id, attempt_id, worker, attempt_no
@@ -808,6 +854,32 @@ class SchedulingService:
                 "SELECT * FROM attempts WHERE dispatch_id = ? AND worker = ?",
                 (dispatch_id, worker),
             ).fetchone()
+            if existing is None:
+                reserved = conn.execute(
+                    "SELECT id FROM reservations WHERE dispatch_id = ?",
+                    (dispatch_id,),
+                ).fetchone()
+                if reserved is not None:
+                    raise conflict(
+                        "dispatch_reserved",
+                        "a reserved dispatch does not accept other workstations",
+                        dispatch_id=dispatch_id,
+                        reservation_id=reserved["id"],
+                    )
+                enrolled = conn.execute(
+                    "SELECT s.id AS shift_id FROM shift_workstations sw"
+                    " JOIN shifts s ON s.id = sw.shift_id"
+                    " WHERE sw.name = ? AND s.status IN ('planning','open')",
+                    (worker,),
+                ).fetchone()
+                if enrolled is not None:
+                    raise conflict(
+                        "workstation_reserved",
+                        "this workstation is enrolled in a shift and cannot"
+                        " join ordinary dispatches",
+                        worker=worker,
+                        shift_id=enrolled["shift_id"],
+                    )
             if existing is not None:
                 if existing["status"] != "dispatched":
                     raise conflict(
@@ -1084,6 +1156,7 @@ class SchedulingService:
             },
             at,
         )
+        self._fulfil_reservation(conn, dispatch["id"], receipt_id, at)
         receipt = conn.execute(
             "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
         ).fetchone()
@@ -1244,6 +1317,7 @@ class SchedulingService:
             },
             at,
         )
+        self._fulfil_reservation(conn, dispatch["id"], receipt_id, at)
         receipt = conn.execute(
             "SELECT * FROM receipts WHERE id = ?", (receipt_id,)
         ).fetchone()
@@ -1707,3 +1781,919 @@ class SchedulingService:
             )
             for row in rows
         ]
+
+    # ---------------------------------------------------------------- shifts
+    #
+    # Capacity booking: one shift of at most 16 half-hour slots is planned at
+    # a time.  While it is `planning`, workstations are enrolled with their
+    # capability tags and open slots, and producers reserve pending batches
+    # into (window, capabilities, consecutive slots) requests.  A reservation
+    # is confirmed only if it *and* every already-confirmed reservation can be
+    # placed simultaneously: each on one qualified workstation, consecutive
+    # slots inside its window, never overlapping on a workstation.  Opening
+    # the shift freezes placements; the shift then runs on a server-side
+    # monotonically advancing slot counter.
+
+    def _get_shift(self, conn: sqlite3.Connection, shift_id: int) -> sqlite3.Row:
+        return _row_or_404(
+            conn.execute("SELECT * FROM shifts WHERE id = ?", (shift_id,)).fetchone(),
+            "shift",
+            shift_id,
+        )
+
+    @staticmethod
+    def _shift_out(row: sqlite3.Row) -> models.ShiftOut:
+        return models.ShiftOut(
+            id=row["id"],
+            slot_count=row["slot_count"],
+            status=row["status"],
+            current_slot=row["current_slot"],
+            created_at=row["created_at"],
+            opened_at=row["opened_at"],
+            closed_at=row["closed_at"],
+        )
+
+    @staticmethod
+    def _workstation_out(row: sqlite3.Row) -> models.WorkstationOut:
+        return models.WorkstationOut(
+            id=row["id"],
+            shift_id=row["shift_id"],
+            name=row["name"],
+            capabilities=_loads(row["capabilities"]) or [],
+            open_slots=_loads(row["open_slots"]) or [],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _reservation_out(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> models.ReservationOut:
+        workstation = None
+        if row["workstation_id"] is not None:
+            ws = conn.execute(
+                "SELECT name FROM shift_workstations WHERE id = ?",
+                (row["workstation_id"],),
+            ).fetchone()
+            workstation = ws["name"] if ws is not None else None
+        start = row["start_slot"]
+        return models.ReservationOut(
+            id=row["id"],
+            shift_id=row["shift_id"],
+            batch_id=row["batch_id"],
+            window_start=row["window_start"],
+            window_end=row["window_end"],
+            slots=row["slot_count"],
+            capabilities=_loads(row["required_caps"]) or [],
+            workstation_id=row["workstation_id"],
+            workstation=workstation,
+            start_slot=start,
+            end_slot=start + row["slot_count"] if start is not None else None,
+            status=row["status"],
+            dispatch_id=row["dispatch_id"],
+            attempt_id=row["attempt_id"],
+            receipt_id=row["receipt_id"],
+            claimed_at_slot=row["claimed_at_slot"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_shift(self, payload: models.ShiftCreate) -> models.ShiftOut:
+        with self.db.transaction() as conn:
+            live = conn.execute(
+                "SELECT id, status FROM shifts WHERE status IN ('planning','open')"
+            ).fetchone()
+            if live is not None:
+                raise conflict(
+                    "shift_already_live",
+                    "only one shift can be planned at a time",
+                    shift_id=live["id"],
+                    status=live["status"],
+                )
+            at = _now()
+            cur = conn.execute(
+                "INSERT INTO shifts (slot_count, status, current_slot, created_at)"
+                " VALUES (?, 'planning', 0, ?)",
+                (payload.slot_count, at),
+            )
+            shift_id = int(cur.lastrowid)
+            _event(
+                conn, "shift", shift_id, "created",
+                {"slot_count": payload.slot_count}, at,
+            )
+            row = conn.execute(
+                "SELECT * FROM shifts WHERE id = ?", (shift_id,)
+            ).fetchone()
+            return self._shift_out(row)
+
+    def list_shifts(self) -> list[models.ShiftOut]:
+        rows = self.db.query("SELECT * FROM shifts ORDER BY id")
+        return [self._shift_out(row) for row in rows]
+
+    def get_shift(self, shift_id: int) -> models.ShiftOut:
+        row = _row_or_404(
+            self.db.query_one("SELECT * FROM shifts WHERE id = ?", (shift_id,)),
+            "shift",
+            shift_id,
+        )
+        return self._shift_out(row)
+
+    def get_schedule(self, shift_id: int) -> models.ShiftScheduleOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            workstations = conn.execute(
+                "SELECT * FROM shift_workstations WHERE shift_id = ? ORDER BY id",
+                (shift_id,),
+            ).fetchall()
+            reservations = conn.execute(
+                "SELECT * FROM reservations WHERE shift_id = ? ORDER BY id",
+                (shift_id,),
+            ).fetchall()
+            return models.ShiftScheduleOut(
+                shift=self._shift_out(shift),
+                workstations=[self._workstation_out(w) for w in workstations],
+                reservations=[
+                    self._reservation_out(conn, r) for r in reservations
+                ],
+            )
+
+    # --------------------------------------------------------- workstations
+
+    @staticmethod
+    def _normalise_slots(raw: list[int], slot_count: int) -> list[int]:
+        slots = sorted(set(raw))
+        if not slots:
+            raise conflict(
+                "empty_calendar",
+                "a workstation must open at least one slot",
+            )
+        for slot in slots:
+            if slot < 0 or slot >= slot_count:
+                raise conflict(
+                    "slot_out_of_range",
+                    f"slot {slot} is outside the shift's slots"
+                    f" 0..{slot_count - 1}",
+                    slot=slot,
+                    slot_count=slot_count,
+                )
+        return slots
+
+    def enrol_workstation(
+        self, shift_id: int, payload: models.WorkstationEnrolIn
+    ) -> models.WorkstationOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            if shift["status"] != "planning":
+                raise conflict(
+                    "shift_not_planning",
+                    "workstations can only be enrolled while the shift is"
+                    " being planned",
+                    shift_id=shift_id,
+                    status=shift["status"],
+                )
+            slots = self._normalise_slots(payload.open_slots, shift["slot_count"])
+            duplicate = conn.execute(
+                "SELECT 1 FROM shift_workstations WHERE shift_id = ? AND name = ?",
+                (shift_id, payload.name),
+            ).fetchone()
+            if duplicate is not None:
+                raise conflict(
+                    "workstation_already_enrolled",
+                    "this workstation is already enrolled in the shift",
+                    shift_id=shift_id,
+                    name=payload.name,
+                )
+            busy = conn.execute(
+                "SELECT id FROM attempts WHERE worker = ? AND status = 'dispatched'"
+                " LIMIT 1",
+                (payload.name,),
+            ).fetchone()
+            if busy is not None:
+                raise conflict(
+                    "workstation_busy",
+                    "a workstation with an active attempt cannot be enrolled",
+                    name=payload.name,
+                    attempt_id=busy["id"],
+                )
+            at = _now()
+            cur = conn.execute(
+                "INSERT INTO shift_workstations"
+                " (shift_id, name, capabilities, open_slots, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    shift_id,
+                    payload.name,
+                    _json(payload.capabilities),
+                    _json(slots),
+                    at,
+                    at,
+                ),
+            )
+            workstation_id = int(cur.lastrowid)
+            _event(
+                conn,
+                "workstation",
+                workstation_id,
+                "enrolled",
+                {
+                    "shift_id": shift_id,
+                    "name": payload.name,
+                    "capabilities": payload.capabilities,
+                    "open_slots": slots,
+                },
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM shift_workstations WHERE id = ?", (workstation_id,)
+            ).fetchone()
+            return self._workstation_out(row)
+
+    def list_workstations(self, shift_id: int) -> list[models.WorkstationOut]:
+        with self.db.transaction() as conn:
+            self._get_shift(conn, shift_id)
+            rows = conn.execute(
+                "SELECT * FROM shift_workstations WHERE shift_id = ? ORDER BY id",
+                (shift_id,),
+            ).fetchall()
+            return [self._workstation_out(row) for row in rows]
+
+    def update_workstation_calendar(
+        self, shift_id: int, workstation_id: int, payload: models.WorkstationCalendarIn
+    ) -> models.WorkstationOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            if shift["status"] != "planning":
+                raise conflict(
+                    "shift_not_planning",
+                    "calendars can only change before the shift opens",
+                    shift_id=shift_id,
+                    status=shift["status"],
+                )
+            workstation = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM shift_workstations WHERE id = ? AND shift_id = ?",
+                    (workstation_id, shift_id),
+                ).fetchone(),
+                "workstation",
+                workstation_id,
+            )
+            slots = self._normalise_slots(payload.open_slots, shift["slot_count"])
+            at = _now()
+            # Tentative update: if the new calendar makes the confirmed
+            # reservations infeasible, the conflict below rolls the whole
+            # transaction back and the original arrangement is untouched.
+            conn.execute(
+                "UPDATE shift_workstations SET open_slots = ?, updated_at = ?"
+                " WHERE id = ?",
+                (_json(slots), at, workstation_id),
+            )
+            placements = self._solve_shift_placements(conn, shift_id)
+            if placements is None:
+                raise conflict(
+                    "calendar_breaks_guarantees",
+                    "the calendar change would break confirmed reservations;"
+                    " it was not applied",
+                    shift_id=shift_id,
+                    workstation_id=workstation_id,
+                )
+            self._apply_placements(conn, placements, at)
+            _event(
+                conn,
+                "workstation",
+                workstation_id,
+                "calendar_updated",
+                {"shift_id": shift_id, "open_slots": slots},
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM shift_workstations WHERE id = ?", (workstation_id,)
+            ).fetchone()
+            return self._workstation_out(row)
+
+    # --------------------------------------------------------- reservations
+
+    def create_reservation(
+        self, shift_id: int, payload: models.ReservationCreate
+    ) -> models.ReservationOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            if shift["status"] != "planning":
+                raise conflict(
+                    "shift_not_planning",
+                    "reservations can only be booked while the shift is"
+                    " being planned",
+                    shift_id=shift_id,
+                    status=shift["status"],
+                )
+            if payload.window_start >= payload.window_end:
+                raise conflict(
+                    "invalid_window",
+                    "window_start must be before window_end",
+                    window_start=payload.window_start,
+                    window_end=payload.window_end,
+                )
+            if payload.window_end > shift["slot_count"]:
+                raise conflict(
+                    "window_out_of_range",
+                    "the window exceeds the shift's slots",
+                    window_end=payload.window_end,
+                    slot_count=shift["slot_count"],
+                )
+            if payload.slots > payload.window_end - payload.window_start:
+                raise conflict(
+                    "window_too_small",
+                    "the reservation needs more consecutive slots than the"
+                    " window allows",
+                    slots=payload.slots,
+                    window_start=payload.window_start,
+                    window_end=payload.window_end,
+                )
+            batch = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM batches WHERE id = ?", (payload.batch_id,)
+                ).fetchone(),
+                "batch",
+                payload.batch_id,
+            )
+            if batch["status"] not in ("queued", "failed"):
+                raise conflict(
+                    "batch_not_pending",
+                    "only a pending (queued or failed) batch can be reserved",
+                    batch_id=payload.batch_id,
+                    status=batch["status"],
+                )
+            if not self._active_demands_for_batch(conn, batch["id"]):
+                raise conflict(
+                    "batch_without_demand",
+                    "the batch has no active demand to reserve capacity for",
+                    batch_id=payload.batch_id,
+                )
+            live = conn.execute(
+                "SELECT id FROM reservations"
+                " WHERE batch_id = ? AND status IN ('confirmed','claimed')",
+                (batch["id"],),
+            ).fetchone()
+            if live is not None:
+                raise conflict(
+                    "reservation_already_active",
+                    "the batch already has a live reservation",
+                    batch_id=batch["id"],
+                    reservation_id=live["id"],
+                )
+            at = _now()
+            # Tentative insert: rolled back together with everything else if
+            # no simultaneous placement exists.
+            cur = conn.execute(
+                "INSERT INTO reservations"
+                " (shift_id, batch_id, window_start, window_end, slot_count,"
+                "  required_caps, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)",
+                (
+                    shift_id,
+                    batch["id"],
+                    payload.window_start,
+                    payload.window_end,
+                    payload.slots,
+                    _json(payload.capabilities),
+                    at,
+                    at,
+                ),
+            )
+            reservation_id = int(cur.lastrowid)
+            placements = self._solve_shift_placements(conn, shift_id)
+            if placements is None:
+                raise conflict(
+                    "reservation_infeasible",
+                    "this request and all confirmed reservations cannot be"
+                    " placed simultaneously; nothing was booked",
+                    shift_id=shift_id,
+                    batch_id=batch["id"],
+                )
+            self._apply_placements(conn, placements, at)
+            _event(
+                conn,
+                "reservation",
+                reservation_id,
+                "confirmed",
+                {
+                    "shift_id": shift_id,
+                    "batch_id": batch["id"],
+                    "window": [payload.window_start, payload.window_end],
+                    "slots": payload.slots,
+                    "capabilities": payload.capabilities,
+                },
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
+            ).fetchone()
+            return self._reservation_out(conn, row)
+
+    def list_reservations(
+        self,
+        shift_id: int | None = None,
+        batch_id: int | None = None,
+        status: str | None = None,
+    ) -> list[models.ReservationOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if shift_id is not None:
+            clauses.append("shift_id = ?")
+            params.append(shift_id)
+        if batch_id is not None:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        sql = "SELECT * FROM reservations"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id"
+        with self.db.transaction() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [self._reservation_out(conn, row) for row in rows]
+
+    def get_reservation(self, reservation_id: int) -> models.ReservationOut:
+        with self.db.transaction() as conn:
+            row = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
+                ).fetchone(),
+                "reservation",
+                reservation_id,
+            )
+            return self._reservation_out(conn, row)
+
+    def get_batch_reservation(self, batch_id: int) -> models.ReservationOut:
+        """The live (confirmed or claimed) reservation guaranteeing a batch."""
+        with self.db.transaction() as conn:
+            _row_or_404(
+                conn.execute(
+                    "SELECT id FROM batches WHERE id = ?", (batch_id,)
+                ).fetchone(),
+                "batch",
+                batch_id,
+            )
+            row = conn.execute(
+                "SELECT * FROM reservations"
+                " WHERE batch_id = ? AND status IN ('confirmed','claimed')",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                raise not_found("reservation", f"batch:{batch_id}")
+            return self._reservation_out(conn, row)
+
+    # ------------------------------------------------------ placement solver
+
+    def _solve_shift_placements(
+        self, conn: sqlite3.Connection, shift_id: int
+    ) -> dict[int, tuple[int, int]] | None:
+        """Place every confirmed reservation of the shift simultaneously.
+
+        Returns ``{reservation_id: (workstation_id, start_slot)}`` or ``None``
+        when no assignment satisfies all windows, capabilities, calendars and
+        the no-overlap-per-workstation rule.
+        """
+        reservations = conn.execute(
+            "SELECT * FROM reservations WHERE shift_id = ? AND status = 'confirmed'"
+            " ORDER BY id",
+            (shift_id,),
+        ).fetchall()
+        if not reservations:
+            return {}
+        workstations = [
+            {
+                "id": row["id"],
+                "caps": set(_loads(row["capabilities"]) or []),
+                "open": set(_loads(row["open_slots"]) or []),
+            }
+            for row in conn.execute(
+                "SELECT * FROM shift_workstations WHERE shift_id = ? ORDER BY id",
+                (shift_id,),
+            ).fetchall()
+        ]
+
+        candidates: dict[int, list[tuple[int, int]]] = {}
+        for res in reservations:
+            required = set(_loads(res["required_caps"]) or [])
+            options: list[tuple[int, int]] = []
+            for ws in workstations:
+                if not required <= ws["caps"]:
+                    continue
+                last_start = res["window_end"] - res["slot_count"]
+                for start in range(res["window_start"], last_start + 1):
+                    if all(
+                        slot in ws["open"]
+                        for slot in range(start, start + res["slot_count"])
+                    ):
+                        options.append((ws["id"], start))
+            if not options:
+                return None
+            # Prefer the current placement so re-solves stay stable, then be
+            # deterministic by (workstation, start).
+            current = (res["workstation_id"], res["start_slot"])
+            options.sort(key=lambda option: (option != current, option[0], option[1]))
+            candidates[res["id"]] = options
+
+        ordered = sorted(reservations, key=lambda r: len(candidates[r["id"]]))
+        occupied: dict[int, set[int]] = {ws["id"]: set() for ws in workstations}
+        assignment: dict[int, tuple[int, int]] = {}
+
+        def place(index: int) -> bool:
+            if index == len(ordered):
+                return True
+            res = ordered[index]
+            for ws_id, start in candidates[res["id"]]:
+                slots = set(range(start, start + res["slot_count"]))
+                if occupied[ws_id] & slots:
+                    continue
+                occupied[ws_id] |= slots
+                assignment[res["id"]] = (ws_id, start)
+                if place(index + 1):
+                    return True
+                del assignment[res["id"]]
+                occupied[ws_id] -= slots
+            return False
+
+        return assignment if place(0) else None
+
+    def _apply_placements(
+        self,
+        conn: sqlite3.Connection,
+        placements: dict[int, tuple[int, int]],
+        at: str,
+    ) -> None:
+        for reservation_id, (workstation_id, start) in placements.items():
+            row = conn.execute(
+                "SELECT workstation_id, start_slot FROM reservations WHERE id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row["workstation_id"] == workstation_id and row["start_slot"] == start:
+                continue
+            conn.execute(
+                "UPDATE reservations SET workstation_id = ?, start_slot = ?,"
+                " updated_at = ? WHERE id = ?",
+                (workstation_id, start, at, reservation_id),
+            )
+            _event(
+                conn,
+                "reservation",
+                reservation_id,
+                "replaced",
+                {"workstation_id": workstation_id, "start_slot": start},
+                at,
+            )
+
+    # ------------------------------------------------------- shift lifecycle
+
+    def open_shift(self, shift_id: int) -> models.ShiftOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            if shift["status"] != "planning":
+                raise conflict(
+                    "shift_not_planning",
+                    "only a planned shift can be opened",
+                    shift_id=shift_id,
+                    status=shift["status"],
+                )
+            at = _now()
+            # Placements are already stored on the reservations; opening only
+            # freezes them (no more enrolments, calendars or bookings).
+            conn.execute(
+                "UPDATE shifts SET status = 'open', opened_at = ?,"
+                " current_slot = 0 WHERE id = ?",
+                (at, shift_id),
+            )
+            _event(
+                conn, "shift", shift_id, "opened",
+                {"slot_count": shift["slot_count"]}, at,
+            )
+            row = conn.execute(
+                "SELECT * FROM shifts WHERE id = ?", (shift_id,)
+            ).fetchone()
+            return self._shift_out(row)
+
+    def advance_shift(
+        self, shift_id: int, to_slot: int | None = None
+    ) -> models.ShiftOut:
+        with self.db.transaction() as conn:
+            shift = self._get_shift(conn, shift_id)
+            if shift["status"] != "open":
+                raise conflict(
+                    "shift_not_open",
+                    "only an open shift advances",
+                    shift_id=shift_id,
+                    status=shift["status"],
+                )
+            target = shift["current_slot"] + 1 if to_slot is None else to_slot
+            if target <= shift["current_slot"]:
+                raise conflict(
+                    "slot_not_monotonic",
+                    "the shift clock only moves forward",
+                    current_slot=shift["current_slot"],
+                    requested_slot=target,
+                )
+            if target > shift["slot_count"]:
+                raise conflict(
+                    "slot_out_of_range",
+                    "the shift has no slot beyond its slot count",
+                    current_slot=shift["current_slot"],
+                    requested_slot=target,
+                    slot_count=shift["slot_count"],
+                )
+            at = _now()
+            conn.execute(
+                "UPDATE shifts SET current_slot = ? WHERE id = ?",
+                (target, shift_id),
+            )
+            self._sweep_shift(conn, shift_id, target, at)
+            closed = target >= shift["slot_count"]
+            if closed:
+                conn.execute(
+                    "UPDATE shifts SET status = 'closed', closed_at = ?"
+                    " WHERE id = ?",
+                    (at, shift_id),
+                )
+            _event(
+                conn,
+                "shift",
+                shift_id,
+                "advanced",
+                {
+                    "from_slot": shift["current_slot"],
+                    "to_slot": target,
+                    "closed": closed,
+                },
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM shifts WHERE id = ?", (shift_id,)
+            ).fetchone()
+            return self._shift_out(row)
+
+    def _sweep_shift(
+        self, conn: sqlite3.Connection, shift_id: int, now_slot: int, at: str
+    ) -> None:
+        """Apply time-based transitions after the shift clock moved."""
+        # Unclaimed reservations whose start slot has passed are missed; the
+        # batch simply becomes ordinary work again (no automatic rebooking).
+        missed = conn.execute(
+            "SELECT * FROM reservations WHERE shift_id = ?"
+            " AND status = 'confirmed' AND start_slot < ?",
+            (shift_id, now_slot),
+        ).fetchall()
+        for res in missed:
+            conn.execute(
+                "UPDATE reservations SET status = 'missed', updated_at = ?"
+                " WHERE id = ?",
+                (at, res["id"]),
+            )
+            _event(
+                conn,
+                "reservation",
+                res["id"],
+                "missed",
+                {
+                    "batch_id": res["batch_id"],
+                    "start_slot": res["start_slot"],
+                    "current_slot": now_slot,
+                },
+                at,
+            )
+        # Claimed reservations whose reserved end slot has begun without an
+        # accepted receipt time out; their expired attempt is closed so a
+        # late receipt can never be booked.
+        claimed = conn.execute(
+            "SELECT * FROM reservations WHERE shift_id = ? AND status = 'claimed'",
+            (shift_id,),
+        ).fetchall()
+        for res in claimed:
+            end_slot = res["start_slot"] + res["slot_count"]
+            if end_slot > now_slot:
+                continue
+            dispatch = conn.execute(
+                "SELECT * FROM dispatches WHERE id = ?", (res["dispatch_id"],)
+            ).fetchone()
+            if dispatch is not None and dispatch["status"] == "active":
+                self._void_expired_dispatch(conn, dispatch, at)
+            conn.execute(
+                "UPDATE reservations SET status = 'timed_out', updated_at = ?"
+                " WHERE id = ?",
+                (at, res["id"]),
+            )
+            _event(
+                conn,
+                "reservation",
+                res["id"],
+                "timed_out",
+                {
+                    "batch_id": res["batch_id"],
+                    "dispatch_id": res["dispatch_id"],
+                    "end_slot": end_slot,
+                    "current_slot": now_slot,
+                },
+                at,
+            )
+
+    def _void_expired_dispatch(
+        self, conn: sqlite3.Connection, dispatch: sqlite3.Row, at: str
+    ) -> None:
+        """Void a dispatch whose reservation timed out (no receipt booked)."""
+        conn.execute(
+            "UPDATE attempts SET status = 'cancelled', updated_at = ?"
+            " WHERE dispatch_id = ? AND status = 'dispatched'",
+            (at, dispatch["id"]),
+        )
+        conn.execute(
+            "UPDATE dispatches SET status = 'void', voided_at = ? WHERE id = ?",
+            (at, dispatch["id"]),
+        )
+        demands = conn.execute(
+            "SELECT id FROM demands WHERE batch_id = ?"
+            " AND status IN ('waiting','claimed')",
+            (dispatch["batch_id"],),
+        ).fetchall()
+        for demand in demands:
+            conn.execute(
+                "UPDATE demands SET dispatch_id = NULL, updated_at = ?"
+                " WHERE id = ?",
+                (at, demand["id"]),
+            )
+        batch = conn.execute(
+            "SELECT * FROM batches WHERE id = ?", (dispatch["batch_id"],)
+        ).fetchone()
+        if demands:
+            # Back to ordinary scheduling; nothing is rebooked automatically.
+            conn.execute(
+                "UPDATE batches SET status = 'failed', updated_at = ? WHERE id = ?",
+                (at, batch["id"]),
+            )
+            self._set_frame_work(conn, batch["frame_id"], batch["id"], at)
+        else:
+            conn.execute(
+                "UPDATE batches SET status = 'cancelled', updated_at = ?"
+                " WHERE id = ?",
+                (at, batch["id"]),
+            )
+            self._clear_frame_work_if(conn, batch["frame_id"], batch["id"])
+        _event(
+            conn,
+            "dispatch",
+            dispatch["id"],
+            "expired",
+            {"batch_id": dispatch["batch_id"]},
+            at,
+        )
+
+    def claim_reservation(
+        self, reservation_id: int, workstation: str
+    ) -> models.DispatchOut:
+        with self.db.transaction() as conn:
+            res = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM reservations WHERE id = ?", (reservation_id,)
+                ).fetchone(),
+                "reservation",
+                reservation_id,
+            )
+            shift = self._get_shift(conn, res["shift_id"])
+            if res["status"] != "confirmed":
+                raise conflict(
+                    "reservation_not_claimable",
+                    "only a confirmed reservation can be claimed",
+                    reservation_id=reservation_id,
+                    status=res["status"],
+                )
+            if shift["status"] != "open":
+                raise conflict(
+                    "shift_not_open",
+                    "reservations are claimed only while the shift is open",
+                    shift_id=shift["id"],
+                    status=shift["status"],
+                )
+            ws = conn.execute(
+                "SELECT * FROM shift_workstations WHERE id = ?",
+                (res["workstation_id"],),
+            ).fetchone()
+            if ws is None or ws["name"] != workstation:
+                raise conflict(
+                    "workstation_mismatch",
+                    "only the assigned workstation may claim this reservation",
+                    reservation_id=reservation_id,
+                    workstation_id=res["workstation_id"],
+                )
+            if shift["current_slot"] != res["start_slot"]:
+                raise conflict(
+                    "reservation_not_due",
+                    "the batch is claimed exactly at the reservation's"
+                    " start slot",
+                    reservation_id=reservation_id,
+                    current_slot=shift["current_slot"],
+                    start_slot=res["start_slot"],
+                )
+            batch = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM batches WHERE id = ?", (res["batch_id"],)
+                ).fetchone(),
+                "batch",
+                res["batch_id"],
+            )
+            at = _now()
+            if not self._claimable_demands(conn, batch["id"]):
+                # Defensive: cancelling the last demand releases the
+                # reservation, so this should be unreachable.
+                conn.execute(
+                    "UPDATE reservations SET status = 'released', updated_at = ?"
+                    " WHERE id = ?",
+                    (at, res["id"]),
+                )
+                self._normalise_empty_batch(conn, batch["id"], at)
+                raise conflict(
+                    "reservation_without_demand",
+                    "the batch no longer has an active demand; the"
+                    " reservation was released",
+                    reservation_id=reservation_id,
+                )
+            dispatch_id, attempt_id, attempt_no = self._create_dispatch(
+                conn, batch, workstation, at
+            )
+            conn.execute(
+                "UPDATE reservations SET status = 'claimed', dispatch_id = ?,"
+                " attempt_id = ?, claimed_at_slot = ?, updated_at = ?"
+                " WHERE id = ?",
+                (dispatch_id, attempt_id, shift["current_slot"], at, res["id"]),
+            )
+            _event(
+                conn,
+                "reservation",
+                res["id"],
+                "claimed",
+                {
+                    "batch_id": batch["id"],
+                    "dispatch_id": dispatch_id,
+                    "attempt_id": attempt_id,
+                    "workstation": workstation,
+                    "slot": shift["current_slot"],
+                },
+                at,
+            )
+            return self._dispatch_out(
+                conn, batch, dispatch_id, attempt_id, workstation, attempt_no
+            )
+
+    def _release_orphaned_reservation(
+        self, conn: sqlite3.Connection, batch_id: int, at: str
+    ) -> bool:
+        """Release an unclaimed reservation whose batch lost all demands."""
+        res = conn.execute(
+            "SELECT * FROM reservations WHERE batch_id = ? AND status = 'confirmed'",
+            (batch_id,),
+        ).fetchone()
+        if res is None:
+            return False
+        if self._active_demands_for_batch(conn, batch_id):
+            return False
+        conn.execute(
+            "UPDATE reservations SET status = 'released', updated_at = ?"
+            " WHERE id = ?",
+            (at, res["id"]),
+        )
+        _event(
+            conn,
+            "reservation",
+            res["id"],
+            "released",
+            {"batch_id": batch_id, "reason": "no_active_demand"},
+            at,
+        )
+        return True
+
+    def _fulfil_reservation(
+        self, conn: sqlite3.Connection, dispatch_id: int, receipt_id: int, at: str
+    ) -> None:
+        """Mark a claimed reservation fulfilled when its receipt is accepted.
+
+        A claimed reservation with an active dispatch always has
+        ``current_slot < end_slot`` (the slot sweep voids the dispatch the
+        moment the reserved end slot begins), so any receipt accepted here
+        arrived inside the booked window.
+        """
+        res = conn.execute(
+            "SELECT * FROM reservations WHERE dispatch_id = ? AND status = 'claimed'",
+            (dispatch_id,),
+        ).fetchone()
+        if res is None:
+            return
+        conn.execute(
+            "UPDATE reservations SET status = 'fulfilled', receipt_id = ?,"
+            " updated_at = ? WHERE id = ?",
+            (receipt_id, at, res["id"]),
+        )
+        _event(
+            conn,
+            "reservation",
+            res["id"],
+            "fulfilled",
+            {"dispatch_id": dispatch_id, "receipt_id": receipt_id},
+            at,
+        )

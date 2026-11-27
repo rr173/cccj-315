@@ -299,3 +299,119 @@ class EventOut(_Model):
     action: str
     detail: dict[str, Any] | None = None
     created_at: str
+
+
+# ------------------------------------------------------- capacity booking
+
+
+def _clean_tags(value: list[str]) -> list[str]:
+    tags = sorted({item.strip() for item in value})
+    if any(not tag for tag in tags):
+        raise ValueError("capability tags must not be blank")
+    return tags
+
+
+class ShiftCreate(_Model):
+    # One shift covers at most 16 half-hour slots.
+    slot_count: StrictInt = Field(ge=1, le=16)
+
+
+class ShiftOut(_Model):
+    id: int
+    slot_count: int
+    status: str
+    current_slot: int
+    created_at: str
+    opened_at: str | None = None
+    closed_at: str | None = None
+
+
+class WorkstationEnrolIn(_Model):
+    name: str = Field(min_length=1, max_length=200)
+    capabilities: list[str] = Field(default_factory=list, max_length=64)
+    open_slots: list[StrictInt] = Field(min_length=1, max_length=16)
+
+    @field_validator("name")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("capabilities")
+    @classmethod
+    def _tags(cls, value: list[str]) -> list[str]:
+        return _clean_tags(value)
+
+
+class WorkstationCalendarIn(_Model):
+    open_slots: list[StrictInt] = Field(min_length=1, max_length=16)
+
+
+class WorkstationOut(_Model):
+    id: int
+    shift_id: int
+    name: str
+    capabilities: list[str]
+    open_slots: list[int]
+    created_at: str
+    updated_at: str
+
+
+class ReservationCreate(_Model):
+    batch_id: int
+    window_start: StrictInt = Field(ge=0)
+    window_end: StrictInt = Field(ge=1)
+    # Consecutive slots the batch occupies on one workstation.
+    slots: StrictInt = Field(ge=1, le=16)
+    capabilities: list[str] = Field(default_factory=list, max_length=64)
+
+    @field_validator("capabilities")
+    @classmethod
+    def _tags(cls, value: list[str]) -> list[str]:
+        return _clean_tags(value)
+
+
+class ReservationOut(_Model):
+    id: int
+    shift_id: int
+    batch_id: int
+    window_start: int
+    window_end: int
+    slots: int
+    capabilities: list[str]
+    workstation_id: int | None = None
+    workstation: str | None = None
+    start_slot: int | None = None
+    end_slot: int | None = None
+    status: str
+    dispatch_id: int | None = None
+    attempt_id: int | None = None
+    receipt_id: int | None = None
+    claimed_at_slot: int | None = None
+    created_at: str
+    updated_at: str
+
+
+class ReservationClaimIn(_Model):
+    workstation: str = Field(min_length=1, max_length=200)
+
+    @field_validator("workstation")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ShiftAdvanceIn(_Model):
+    # Monotonic: must move past the current slot, never backwards.
+    to_slot: StrictInt | None = Field(default=None, ge=1)
+
+
+class ShiftScheduleOut(_Model):
+    shift: ShiftOut
+    workstations: list[WorkstationOut]
+    reservations: list[ReservationOut]
