@@ -9,6 +9,7 @@ app/
   main.py       FastAPI 应用工厂 / lifespan / 错误处理
   routes.py     REST 路由（前缀 /api/v1）
   service.py    调度与计费核心逻辑（所有写操作在一个事务内串行化）
+  review.py     送审单 / 合成工序核心逻辑（同一事务封装，可与作废联动）
   models.py     Pydantic 请求 / 响应模型
   db.py         SQLite 连接与 BEGIN IMMEDIATE 事务封装
   schema.sql    表结构（含唯一索引级不变量）
@@ -152,6 +153,83 @@ pytest
 
 不做优先级排序，也不做并行资源规划：每次领取按 batch 创建顺序取最早一个。
 
+## 送审单（合成 / Review Orders）
+
+制片把**已交付的渲染帧**组织成送审单，交给合成组制作镜头送审包。服务不运行
+真实合成：合成组通过独立的领取 / 回执接口驱动工序，服务只负责引用有效性、
+依赖传播、幂等与历史冻结。
+
+### 概念
+
+| 概念 | 含义 |
+| --- | --- |
+| review order（送审单） | 一个项目的一份合成定义：若干命名源素材 + 一张工序 DAG + 一个最终工序 |
+| source（源素材） | 对本项目一条**帧交付记录**（delivery）的命名引用，带单调递增的 `generation` |
+| operation（工序） | 一个带 `operation_type` 与 `parameters` 的合成节点，有若干命名输入 |
+| input（输入） | 工序的命名输入槽，按名字引用某个 source 或同一送审单的另一道工序 |
+| attempt（尝试） | 一次领取；冻结本次实际使用的全部输入引用（来源、代次、上游产物） |
+| receipt（回执） | 合成组对尝试的成功（带产物引用）/ 明确失败回执 |
+| product（产物） | 成功回执产生的工序产物，绑定领取时的输入快照 |
+| package（送审包） | 发布时冻结的不可变快照：最终产物 + 当时实际用到的全部源帧与工序产物 |
+
+### 创建校验（`POST /review-orders`）
+
+一次性整体校验，任一不满足即 409（`review_order_invalid`，`details.issues`
+列出全部问题），不落任何数据：
+
+- 每个源素材必须是**同一项目**的 delivery，且其渲染结果仍是 `available`
+  （未作废、未撤销）；
+- 每个工序输入引用的名字必须能解析到某个 source 或工序；禁止自依赖；
+- 工序依赖不允许成环（`cyclic_dependency`）；
+- 必须指定存在的最终工序；所有工序与所有源素材都必须**参与最终产物**
+  （不可达工序 `unreachable_operation`、未使用源 `unused_source` 一律拒绝）；
+- source 名、工序名在各自类别内唯一，工序内输入名唯一。
+
+### 领取与回执（合成组接口）
+
+- `POST /compositing/claims`：可指定 `order_id` + `operation` 领取指定工序，
+  也可全工作室领取最早一个可领工序（无可领返回 204）。**只有全部输入有效且
+  已有产物**的工序可领：source 输入要求渲染结果仍 available，工序输入要求上游
+  有当前有效产物。领取返回唯一 `attempt_id` 和这次实际使用的输入引用
+  （含 source 代次与上游 product id）。每道工序同时最多一个有效尝试
+  （`uq_review_attempts_active` 兜底）。
+- `POST /compositing/attempts/{id}/receipts`：
+  - 成功回执必须给 `product_ref`，服务生成产物并挂到工序上；
+  - 明确失败不产生产物，尝试关闭，工序可重新领取；
+  - `(attempt, idempotency_key)` 唯一：相同回执重送返回原处理结果
+    （`duplicate: true`），换 outcome / 换产物的冲突回执返回 409，**不覆盖**
+    既有状态（被拒回执也落库，保证重放答案一致）；
+  - 领取后若输入发生变化（换源 / 作废），尝试被置 `superseded`，迟到的回执
+    一律 409（`inputs_invalidated`），失效产物不可能重新参与合成。
+- `GET /review-orders/{id}` 可查看每道工序的当前状态：`claimable`（可领）、
+  `running`（在做）、`completed`（已完成）、`blocked`（等待，附带
+  `waiting_for_inputs` / `input_invalid` 原因）及其当前产物；
+  `GET /review-orders/{id}/attempts` 查看尝试历史。
+
+### 换源与作废传播
+
+- 换源 `POST /review-orders/{id}/sources/{name}/replace`（仅未发布单）：
+  替换物必须是同项目另一条结果仍有效的 delivery；每次替换都把 source
+  `generation + 1`（**即使换回原素材也是新一代次**），并沿 DAG 向下传播：
+  所有（含间接）依赖该素材的工序，在做尝试置 `superseded`、当前产物作废，
+  必须重新执行；不受影响的工序保留在做尝试与有效产物。
+- 渲染结果作废（既有 `POST /results/{id}/invalidate`）在同一事务内联动：
+  引用该结果的**未发布**送审单对应 source 失效并做同样的传播；已发布单及其
+  送审包完全不动。
+- 因为代次变化与快照比对，换回旧素材也无法复活旧尝试 / 旧产物。
+
+### 发布与送审包
+
+- `POST /review-orders/{id}/publish`：仅当最终产物有效、每个 source 仍指向
+  available 结果、且最终产物闭包内每道工序都有有效产物时才能发布。发布在一个
+  事务内冻结快照（最终产物 + 全部实际使用的源帧结果与各工序产物及其输入），
+  因此发布与换源 / 作废并发时不可能产生混用新旧产物的包。
+- 重复发布返回同一个包（`duplicate: true`），不生成第二份；之后源帧作废不改动
+  这份历史。`GET /review-orders/{id}/package` 按送审单查回唯一送审包；未发布
+  查询返回 409（`review_not_published`）。发布后送审单冻结，不能再领取或换源。
+- 全部状态（送审单、有效尝试、回执、产物、送审包）落 SQLite，重启保留；
+  帧交付、费用与班次预约规则均未改动。
+
 ## 主要接口
 
 ```
@@ -188,6 +266,17 @@ GET  /api/v1/shifts/{id}/reservations        预约列表（status / batch_id �
 GET  /api/v1/reservations/{id}               预约详情（工位、时段、兑现）
 POST /api/v1/reservations/{id}/claim         工位在起始格领取 {workstation}
 GET  /api/v1/batches/{id}/reservation        该批次的有效预约（无则 404）
+
+POST /api/v1/review-orders                            创建送审单 {project_id, sources, operations, final_operation}
+GET  /api/v1/review-orders                            送审单列表（project_id / status 过滤）
+GET  /api/v1/review-orders/{id}                       送审单详情（工序状态、输入、当前产物）
+POST /api/v1/review-orders/{id}/publish               发布并生成（或取回）送审包
+GET  /api/v1/review-orders/{id}/package              查回唯一送审包（未发布 409）
+GET  /api/v1/review-orders/{id}/attempts             该单的合成尝试历史
+POST /api/v1/review-orders/{id}/sources/{name}/replace  换源 {delivery_id}（仅未发布单）
+POST /api/v1/compositing/claims                       合成领取 {worker, order_id?, operation?}（无任务 204）
+GET  /api/v1/compositing/attempts/{id}                合成尝试状态（含冻结输入）
+POST /api/v1/compositing/attempts/{id}/receipts       合成回执 {worker, outcome, idempotency_key, product_ref?}
 ```
 
 错误统一为 `{"error": {"code", "message", "details"}}`。
@@ -199,15 +288,20 @@ GET  /api/v1/batches/{id}/reservation        该批次的有效预约（无则 4
   求解并落库，不可行则整体回滚，因此不会出现双占或半生效的安排。
 - 数据库层面兜底：每帧一个活结果、每 dispatch 一条成功回执、
   每项目每帧一个有效需求、每 (dispatch, project) 一条计费、
-  每批次一个有效预约、同时最多一个未收班的班次。
+  每批次一个有效预约、同时最多一个未收班的班次、每道合成工序最多一个有效
+  尝试、每条送审单最多一个送审包、每条合成尝试的幂等键唯一。
 - 并发领取不会拿到同一个 batch；并发回执只会记一次账；推进时隙与回执竞争
   时，回执先到则正常计费，时隙先到则尝试过期、迟到回执 409 不计费。
+- 送审单的领取、回执、换源、作废联动与发布同样走单连接串行事务：换源 / 作废
+  与回执竞争时迟到回执 409，失效产物不会重新参与合成；发布与换源 / 作废竞争
+  时要么整体发布成功（快照一致），要么整体拒绝，不会出现混用新旧产物的包。
 
 ## 测试
 
 ```
-pytest            # 75 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
+pytest            # 105 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
                   # 幂等重送、作废、免费复用、查询、并发竞争、
                   # 班次/工位/预约全生命周期、排程可行性、错过/超时/释放、
-                  # 重启持久化、预约与推进/回执并发
+                  # 重启持久化、预约与推进/回执并发，以及送审单的图校验、
+                  # 领取/回执幂等、换源与作废传播、发布快照、并发竞争与重启持久化
 ```

@@ -15,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import __version__
 from .db import Database
 from .errors import ApiError
+from .review import ReviewService
 from .routes import router
 from .service import SchedulingService
 
@@ -46,7 +47,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         db = Database(path)
         app.state.db = db
         app.state.db_path = str(path)
-        app.state.service = SchedulingService(db)
+        review_service = ReviewService(db)
+        app.state.review_service = review_service
+        app.state.service = SchedulingService(db, review_service=review_service)
         try:
             yield
         finally:

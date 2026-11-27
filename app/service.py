@@ -23,11 +23,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from .db import Database
 from .errors import ApiError, conflict, not_found
 from . import models
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a circular import
+    from .review import ReviewService
 
 
 # ----------------------------------------------------------------- helpers
@@ -204,8 +207,15 @@ def _delivery_out(conn: sqlite3.Connection, row: sqlite3.Row) -> models.Delivery
 
 
 class SchedulingService:
-    def __init__(self, db: Database) -> None:
+    def __init__(
+        self,
+        db: Database,
+        review_service: "ReviewService | None" = None,
+    ) -> None:
         self.db = db
+        # Optional hook so render-result invalidation also invalidates the
+        # inputs of unpublished review orders, inside the same transaction.
+        self.review_service = review_service
 
     # ------------------------------------------------------------- projects
 
@@ -1446,6 +1456,12 @@ class SchedulingService:
                 self._set_frame_work(conn, result["frame_id"], batch["id"], at)
             else:
                 self._clear_frame_work_if(conn, result["frame_id"], result["batch_id"])
+
+            # Render-result invalidation must also invalidate the matching
+            # inputs of every unpublished review order that references it.
+            # Published packages keep their historical snapshot untouched.
+            if self.review_service is not None:
+                self.review_service.handle_result_invalidated(conn, result_id, at)
 
             _event(
                 conn,

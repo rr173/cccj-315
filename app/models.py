@@ -415,3 +415,252 @@ class ShiftScheduleOut(_Model):
     shift: ShiftOut
     workstations: list[WorkstationOut]
     reservations: list[ReservationOut]
+
+
+# ------------------------------------------------------------ review orders
+
+
+class ReviewSourceSpec(_Model):
+    name: str = Field(min_length=1, max_length=200)
+    # A frame delivery record of this project (the "named source material").
+    delivery_id: int
+
+    @field_validator("name")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ReviewInputSpec(_Model):
+    name: str = Field(min_length=1, max_length=200)
+    # Named reference: either a source name or an operation name in the same
+    # order.  The service resolves which kind it is.
+    ref: str = Field(min_length=1, max_length=200)
+
+    @field_validator("name", "ref")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ReviewOperationSpec(_Model):
+    name: str = Field(min_length=1, max_length=200)
+    operation_type: str = Field(min_length=1, max_length=200)
+    # Free-form operation parameters (e.g. {"lut": "cineon", "scale": 0.5}).
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    inputs: list[ReviewInputSpec] = Field(min_length=1, max_length=200)
+
+    @field_validator("name", "operation_type")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ReviewOrderCreate(_Model):
+    project_id: int
+    sources: list[ReviewSourceSpec] = Field(min_length=1, max_length=500)
+    operations: list[ReviewOperationSpec] = Field(min_length=1, max_length=500)
+    final_operation: str = Field(min_length=1, max_length=200)
+
+    @field_validator("final_operation")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ReviewSourceOut(_Model):
+    id: int
+    name: str
+    delivery_id: int
+    result_id: int
+    generation: int
+    frame_id: int
+    asset_version: str
+    render_settings: str
+    frame_number: int
+    # Whether the referenced render result is still usable.
+    valid: bool
+
+
+class ReviewInputOut(_Model):
+    name: str
+    ref_kind: Literal["source", "operation"]
+    ref_id: int
+    ref_name: str
+    generation: int
+    # Whether the live reference this input points at is still usable.
+    valid: bool
+    product_id: int | None = None
+
+
+class ReviewAttemptOut(_Model):
+    id: int
+    operation_id: int
+    worker: str
+    status: str
+    inputs: list[ReviewInputOut]
+    created_at: str
+    updated_at: str
+
+
+class ReviewProductOut(_Model):
+    id: int
+    operation_id: int
+    attempt_id: int
+    product_ref: str
+    created_at: str
+    valid: bool
+
+
+class ReviewOperationOut(_Model):
+    id: int
+    name: str
+    operation_type: str
+    parameters: dict[str, Any]
+    # claimable | running | completed | blocked
+    state: str
+    # Set when state == blocked.
+    blocked_reason: str | None = None
+    inputs: list[ReviewInputOut]
+    current_attempt_id: int | None = None
+    current_product: ReviewProductOut | None = None
+    is_final: bool = False
+
+
+class ReviewOrderOut(_Model):
+    id: int
+    project_id: int
+    status: str
+    final_operation_id: int
+    created_at: str
+    updated_at: str
+    published_at: str | None = None
+    package_id: int | None = None
+    sources: list[ReviewSourceOut]
+    operations: list[ReviewOperationOut]
+
+
+class ReviewClaimIn(_Model):
+    worker: str = Field(min_length=1, max_length=200)
+    # Optional: claim a specific order / operation.  Without them the earliest
+    # claimable operation studio-wide is returned.
+    order_id: int | None = None
+    operation: str | None = Field(default=None, max_length=200)
+
+    @field_validator("worker")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class ReviewClaimOut(_Model):
+    attempt_id: int
+    order_id: int
+    operation_id: int
+    operation: str
+    operation_type: str
+    parameters: dict[str, Any]
+    worker: str
+    created_at: str
+    # The exact input references this attempt must use (frozen at claim time).
+    inputs: list[ReviewInputOut]
+
+
+class ReviewReceiptIn(_Model):
+    worker: str = Field(min_length=1, max_length=200)
+    outcome: Literal["success", "failure"]
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    # Required for success: the produced artifact reference.
+    product_ref: str | None = Field(default=None, max_length=1000)
+    message: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("worker", "idempotency_key")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def _check_product(self) -> "ReviewReceiptIn":
+        if self.outcome == "success" and not (self.product_ref or "").strip():
+            raise ValueError("success receipts require a non-empty 'product_ref'")
+        if self.outcome == "failure" and self.product_ref is not None:
+            raise ValueError("failure receipts must not carry 'product_ref'")
+        return self
+
+
+class ReviewReceiptOut(_Model):
+    receipt_id: int
+    attempt_id: int
+    order_id: int
+    operation_id: int
+    outcome: str
+    accepted: bool
+    duplicate: bool = False
+    reject_code: str | None = None
+    product_id: int | None = None
+    product_ref: str | None = None
+    message: str | None = None
+
+
+class ReviewSourceReplaceIn(_Model):
+    # Another valid frame delivery of the same project.
+    delivery_id: int
+
+
+class ReviewSourceReplaceOut(_Model):
+    order_id: int
+    source: ReviewSourceOut
+    generation: int
+    # Operations (including transitively dependent ones) whose attempts /
+    # products were invalidated by this replacement.
+    invalidated_operations: list[int]
+
+
+class ReviewPackageSourceOut(_Model):
+    source_id: int
+    name: str
+    delivery_id: int
+    result_id: int
+    frame_id: int
+    asset_version: str
+    render_settings: str
+    frame_number: int
+    generation: int
+
+
+class ReviewPackageProductOut(_Model):
+    operation_id: int
+    operation: str
+    product_id: int
+    attempt_id: int
+    product_ref: str
+    inputs: list[ReviewInputOut]
+
+
+class ReviewPackageOut(_Model):
+    package_id: int
+    order_id: int
+    published_at: str
+    duplicate: bool = False
+    final_operation_id: int
+    final_product: ReviewPackageProductOut
+    sources: list[ReviewPackageSourceOut]
+    products: list[ReviewPackageProductOut]

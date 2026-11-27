@@ -361,3 +361,173 @@ CREATE INDEX IF NOT EXISTS idx_reservations_shift
     ON reservations(shift_id, status);
 CREATE INDEX IF NOT EXISTS idx_reservations_batch
     ON reservations(batch_id);
+
+-- ---------------------------------------------------------------------------
+-- Review orders ("送审单": compositing review packages built from delivered
+-- render frames).
+--
+-- A review order names a set of source materials (frame *delivery* records of
+-- one project) and a DAG of compositing operations whose named inputs point at
+-- either a source or another operation.  The compositing team never runs real
+-- compositing here: they claim ready operations and post success / failure
+-- receipts.  Every claim freezes the exact input references (and their
+-- generations) it uses; a source replacement or a result invalidation
+-- supersedes in-flight attempts and invalidates products of every operation
+-- that depends on the changed source, including transitively.
+-- status:
+--   active    - editable inputs / compositing in progress; not yet published
+--   published - a review package snapshot exists; the order is frozen forever
+CREATE TABLE IF NOT EXISTS review_orders (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id          INTEGER NOT NULL REFERENCES projects(id),
+    status              TEXT    NOT NULL,
+    -- Set in the same creating transaction once operations are inserted.
+    final_operation_id  INTEGER,
+    package_id          INTEGER,
+    created_at          TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL,
+    published_at        TEXT,
+    CHECK (status IN ('active', 'published'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_orders_project
+    ON review_orders(project_id, id);
+
+-- One named source material of a review order: a frame delivery of the order's
+-- project.  `generation` is bumped on every replacement (even back to a
+-- previously used delivery), so input snapshots can always tell stale attempts
+-- from current ones.
+CREATE TABLE IF NOT EXISTS review_sources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id     INTEGER NOT NULL REFERENCES review_orders(id),
+    name         TEXT    NOT NULL,
+    delivery_id  INTEGER NOT NULL REFERENCES deliveries(id),
+    result_id    INTEGER NOT NULL REFERENCES results(id),
+    generation   INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    UNIQUE (order_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_sources_order
+    ON review_sources(order_id, id);
+CREATE INDEX IF NOT EXISTS idx_review_sources_result
+    ON review_sources(result_id);
+
+-- One compositing operation of a review order.  `parameters` is canonical JSON
+-- supplied by the producer.  The row stays in place across re-executions;
+-- status/current pointers track its live state.
+-- status:
+--   valid        - its definition/current pointers are live
+--   invalidated  - an input changed underneath it; it must be re-executed
+CREATE TABLE IF NOT EXISTS review_operations (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id            INTEGER NOT NULL REFERENCES review_orders(id),
+    name                TEXT    NOT NULL,
+    operation_type      TEXT    NOT NULL,
+    parameters          TEXT    NOT NULL,
+    status              TEXT    NOT NULL,
+    current_attempt_id  INTEGER,
+    current_product_id  INTEGER,
+    created_at          TEXT    NOT NULL,
+    updated_at          TEXT    NOT NULL,
+    UNIQUE (order_id, name),
+    CHECK (status IN ('valid', 'invalidated'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_operations_order
+    ON review_operations(order_id, id);
+
+-- A named input slot of one operation.  Each slot points at either a source
+-- (ref_kind = 'source') or another operation of the same order.
+CREATE TABLE IF NOT EXISTS review_operation_inputs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id  INTEGER NOT NULL REFERENCES review_operations(id),
+    name          TEXT    NOT NULL,
+    ref_kind      TEXT    NOT NULL,
+    ref_id        INTEGER NOT NULL,
+    created_at    TEXT    NOT NULL,
+    UNIQUE (operation_id, name),
+    CHECK (ref_kind IN ('source', 'operation'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_inputs_op
+    ON review_operation_inputs(operation_id, id);
+CREATE INDEX IF NOT EXISTS idx_review_inputs_ref
+    ON review_operation_inputs(ref_kind, ref_id);
+
+-- One compositing attempt: a claim of one operation.  At most one active
+-- attempt per operation (uq_review_attempts_active).  `inputs_snapshot` freezes
+-- the references and generations actually used by this attempt as canonical
+-- JSON; a late receipt is rejected when the live graph no longer matches it.
+-- status:
+--   active      - claimed, no terminal receipt accepted yet
+--   succeeded   - its success receipt was accepted and produced a product
+--   failed      - an explicit failure receipt was accepted; re-claim allowed
+--   superseded  - an input changed before any receipt could be accepted
+CREATE TABLE IF NOT EXISTS review_attempts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id         INTEGER NOT NULL REFERENCES review_orders(id),
+    operation_id     INTEGER NOT NULL REFERENCES review_operations(id),
+    worker           TEXT    NOT NULL,
+    status           TEXT    NOT NULL,
+    inputs_snapshot  TEXT    NOT NULL,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL,
+    CHECK (status IN ('active', 'succeeded', 'failed', 'superseded'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_review_attempts_active
+    ON review_attempts(operation_id) WHERE status = 'active';
+
+CREATE INDEX IF NOT EXISTS idx_review_attempts_order
+    ON review_attempts(order_id, id);
+
+-- Receipts against compositing attempts.  Rejected (conflicting) receipts are
+-- kept so a replay can be answered deterministically; `accepted` tells the two
+-- apart and `reject_code` records why a receipt was refused.
+CREATE TABLE IF NOT EXISTS review_receipts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id        INTEGER NOT NULL REFERENCES review_attempts(id),
+    outcome           TEXT    NOT NULL,
+    idempotency_key   TEXT    NOT NULL,
+    product_ref       TEXT,
+    message           TEXT,
+    accepted          INTEGER NOT NULL CHECK (accepted IN (0, 1)),
+    reject_code       TEXT,
+    received_at       TEXT    NOT NULL,
+    UNIQUE (attempt_id, idempotency_key),
+    CHECK (outcome IN ('success', 'failure')),
+    CHECK ((outcome = 'success' AND product_ref IS NOT NULL)
+        OR (outcome = 'failure' AND product_ref IS NULL))
+);
+
+-- A product produced by an accepted success receipt.  `inputs_digest` is the
+-- digest of the frozen input snapshot, used to verify a product still matches
+-- the live graph.  Invalidated products are retained for history but never
+-- participate in compositing again.
+CREATE TABLE IF NOT EXISTS review_products (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id               INTEGER NOT NULL REFERENCES review_orders(id),
+    operation_id           INTEGER NOT NULL REFERENCES review_operations(id),
+    producing_attempt_id   INTEGER NOT NULL REFERENCES review_attempts(id),
+    product_ref            TEXT    NOT NULL,
+    inputs_digest          TEXT    NOT NULL,
+    created_at             TEXT    NOT NULL,
+    invalidated_at         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_products_op
+    ON review_products(operation_id, id);
+
+-- The immutable package created when an active order is published.  One order
+-- has at most one package; repeating publish returns this same row.  `snapshot`
+-- holds the final product and every source frame result / operation product
+-- actually used, so later invalidations cannot alter history.
+CREATE TABLE IF NOT EXISTS review_packages (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id          INTEGER NOT NULL UNIQUE REFERENCES review_orders(id),
+    final_product_id  INTEGER NOT NULL REFERENCES review_products(id),
+    snapshot          TEXT    NOT NULL,
+    created_at        TEXT    NOT NULL
+);

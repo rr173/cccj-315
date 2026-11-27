@@ -7,11 +7,16 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from . import models
+from .review import ReviewService
 from .service import SchedulingService
 
 
 def get_service(request: Request) -> SchedulingService:
     return request.app.state.service
+
+
+def get_review_service(request: Request) -> ReviewService:
+    return request.app.state.review_service
 
 
 router = APIRouter()
@@ -499,6 +504,140 @@ def get_batch_reservation(
     batch_id: int, service: SchedulingService = Depends(get_service)
 ) -> models.ReservationOut:
     return service.get_batch_reservation(batch_id)
+
+
+# ------------------------------------------------------------ review orders
+
+
+@router.post(
+    "/review-orders",
+    response_model=models.ReviewOrderOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["review-orders"],
+)
+def create_review_order(
+    payload: models.ReviewOrderCreate,
+    service=Depends(get_review_service),
+) -> models.ReviewOrderOut:
+    return service.create_order(payload)
+
+
+@router.get(
+    "/review-orders",
+    response_model=list[models.ReviewOrderOut],
+    tags=["review-orders"],
+)
+def list_review_orders(
+    project_id: int | None = None,
+    status_filter: Literal["active", "published"] | None = Query(
+        default=None, alias="status"
+    ),
+    service=Depends(get_review_service),
+) -> list[models.ReviewOrderOut]:
+    return service.list_orders(project_id=project_id, status=status_filter)
+
+
+@router.get(
+    "/review-orders/{order_id}",
+    response_model=models.ReviewOrderOut,
+    tags=["review-orders"],
+)
+def get_review_order(
+    order_id: int, service=Depends(get_review_service)
+) -> models.ReviewOrderOut:
+    return service.get_order(order_id)
+
+
+@router.post(
+    "/review-orders/{order_id}/publish",
+    response_model=models.ReviewPackageOut,
+    tags=["review-orders"],
+)
+def publish_review_order(
+    order_id: int, service=Depends(get_review_service)
+) -> models.ReviewPackageOut:
+    return service.publish_order(order_id)
+
+
+@router.get(
+    "/review-orders/{order_id}/package",
+    response_model=models.ReviewPackageOut,
+    tags=["review-orders"],
+)
+def get_review_package(
+    order_id: int, service=Depends(get_review_service)
+) -> models.ReviewPackageOut:
+    return service.get_package(order_id)
+
+
+@router.get(
+    "/review-orders/{order_id}/attempts",
+    response_model=list[models.ReviewAttemptOut],
+    tags=["review-orders"],
+)
+def list_review_attempts(
+    order_id: int, service=Depends(get_review_service)
+) -> list[models.ReviewAttemptOut]:
+    return service.list_attempts(order_id)
+
+
+@router.post(
+    "/review-orders/{order_id}/sources/{source_name}/replace",
+    response_model=models.ReviewSourceReplaceOut,
+    tags=["review-orders"],
+)
+def replace_review_source(
+    order_id: int,
+    source_name: str,
+    payload: models.ReviewSourceReplaceIn,
+    service=Depends(get_review_service),
+) -> models.ReviewSourceReplaceOut:
+    return service.replace_source(order_id, source_name, payload.delivery_id)
+
+
+# ------------------------------------------------------------- compositing
+
+
+@router.post(
+    "/compositing/claims",
+    response_model=models.ReviewClaimOut,
+    responses={204: {"description": "no claimable operation"}},
+    tags=["compositing"],
+)
+def claim_compositing(
+    payload: models.ReviewClaimIn,
+    service=Depends(get_review_service),
+) -> models.ReviewClaimOut | Response:
+    claim = service.claim(
+        payload.worker, order_id=payload.order_id, operation_name=payload.operation
+    )
+    if claim is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return claim
+
+
+@router.get(
+    "/compositing/attempts/{attempt_id}",
+    response_model=models.ReviewAttemptOut,
+    tags=["compositing"],
+)
+def get_compositing_attempt(
+    attempt_id: int, service=Depends(get_review_service)
+) -> models.ReviewAttemptOut:
+    return service.get_attempt(attempt_id)
+
+
+@router.post(
+    "/compositing/attempts/{attempt_id}/receipts",
+    response_model=models.ReviewReceiptOut,
+    tags=["compositing"],
+)
+def submit_compositing_receipt(
+    attempt_id: int,
+    payload: models.ReviewReceiptIn,
+    service=Depends(get_review_service),
+) -> models.ReviewReceiptOut:
+    return service.submit_receipt(attempt_id, payload)
 
 
 __all__ = ["router"]
