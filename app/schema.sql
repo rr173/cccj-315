@@ -1,0 +1,274 @@
+-- Schema for the render scheduling backend.
+--
+-- A frame is identified globally by
+--     (asset version key, render settings key, frame number)
+-- so a successful frame computed for one project can be reused by any other
+-- project in the studio.
+--
+-- A *frame demand* is one project's request for exactly one frame.  Demands
+-- for the same frame are merged into a *batch* (one unit of pending work).
+-- A batch may be dispatched more than once: each dispatch freezes the set of
+-- payer projects at claim time (see dispatches / dispatch_payers).
+--
+-- All timestamps are ISO-8601 UTC strings.
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    created_at  TEXT    NOT NULL
+);
+
+-- Studio-wide asset version identity.  `version_key` is the canonical form
+-- supplied by clients (for example "hero-v003").
+CREATE TABLE IF NOT EXISTS asset_versions (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_key      TEXT    NOT NULL UNIQUE,
+    created_by       INTEGER REFERENCES projects(id),
+    created_at       TEXT    NOT NULL
+);
+
+-- Studio-wide render settings identity.  `settings_key` is a canonical
+-- encoding (a plain name or canonical JSON), `definition` keeps the original
+-- representation for display.
+CREATE TABLE IF NOT EXISTS render_settings (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    settings_key     TEXT    NOT NULL UNIQUE,
+    definition       TEXT    NOT NULL,
+    definition_kind  TEXT    NOT NULL,
+    created_by       INTEGER REFERENCES projects(id),
+    created_at       TEXT    NOT NULL,
+    CHECK (definition_kind IN ('text', 'json'))
+);
+
+CREATE TABLE IF NOT EXISTS frames (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    asset_version_id   INTEGER NOT NULL REFERENCES asset_versions(id),
+    render_settings_id INTEGER NOT NULL REFERENCES render_settings(id),
+    frame_number       INTEGER NOT NULL CHECK (frame_number >= 0),
+    created_at         TEXT    NOT NULL,
+    UNIQUE (asset_version_id, render_settings_id, frame_number)
+);
+
+-- A batch is one mergeable unit of work for a single frame.
+-- status:
+--   queued      - waiting for its first worker claim
+--   running     - a dispatch is active; payer set is frozen
+--   succeeded   - an accepted success receipt exists (result may later be
+--                 invalidated, which moves this batch to `invalidated`)
+--   failed      - an explicit failure; eligible for redispatch
+--   invalidated - its accepted result was revoked
+--   cancelled   - no demand is left, nothing to render
+CREATE TABLE IF NOT EXISTS batches (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    frame_id     INTEGER NOT NULL REFERENCES frames(id),
+    status       TEXT    NOT NULL,
+    attempt_seq  INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    CHECK (status IN
+        ('queued', 'running', 'succeeded', 'failed', 'invalidated', 'cancelled'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_batches_frame_status
+    ON batches(frame_id, status);
+CREATE INDEX IF NOT EXISTS idx_batches_status
+    ON batches(status, id);
+
+-- One dispatch per claim generation of a batch.  The payer set below is
+-- frozen when the dispatch is created and is never modified by later joins,
+-- cancellations or competing receipts.
+-- status:
+--   active   - no accepted receipt yet
+--   settled  - success accepted; charges are final
+--   void     - explicit failure (nothing charged); a redispatch may follow
+CREATE TABLE IF NOT EXISTS dispatches (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id     INTEGER NOT NULL REFERENCES batches(id),
+    attempt_no   INTEGER NOT NULL,
+    status       TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL,
+    settled_at   TEXT,
+    voided_at    TEXT,
+    UNIQUE (batch_id, attempt_no),
+    CHECK (status IN ('active', 'settled', 'void'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatches_batch
+    ON dispatches(batch_id, attempt_no);
+
+-- A project's demand for a frame.  `status` is one of:
+--   waiting    - needs the frame, not part of an active dispatch yet
+--   claimed    - accepted into a dispatch; never put back into the queue by
+--                itself (only explicit failure / invalidation revives work)
+--   ready      - an accepted result exists and waits for confirmation
+--   delivered  - result confirmed by the project (terminal)
+--   cancelled  - project stopped waiting (terminal)
+-- Only one waiting/claimed/ready demand per (project, frame) is allowed;
+-- historical delivered/cancelled demands may remain.
+CREATE TABLE IF NOT EXISTS demands (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id      INTEGER NOT NULL REFERENCES projects(id),
+    frame_id        INTEGER NOT NULL REFERENCES frames(id),
+    status          TEXT    NOT NULL,
+    batch_id        INTEGER REFERENCES batches(id),
+    dispatch_id     INTEGER REFERENCES dispatches(id),
+    result_id       INTEGER REFERENCES results(id),
+    delivery_id     INTEGER REFERENCES deliveries(id),
+    requested_at    TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    cancelled_at    TEXT,
+    CHECK (status IN ('waiting', 'claimed', 'ready', 'delivered', 'cancelled'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_demands_active
+    ON demands(project_id, frame_id)
+    WHERE status IN ('waiting', 'claimed', 'ready');
+
+CREATE INDEX IF NOT EXISTS idx_demands_frame_status
+    ON demands(frame_id, status);
+CREATE INDEX IF NOT EXISTS idx_demands_project_status
+    ON demands(project_id, status);
+
+-- Snapshot of the projects (and the exact demands they held) at dispatch
+-- time.  `share` is filled exactly once, when the success receipt is
+-- accepted.  Late joiners are not inserted here.
+CREATE TABLE IF NOT EXISTS dispatch_payers (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id    INTEGER NOT NULL REFERENCES dispatches(id),
+    project_id     INTEGER NOT NULL REFERENCES projects(id),
+    demand_id      INTEGER NOT NULL REFERENCES demands(id),
+    created_at     TEXT    NOT NULL,
+    share          INTEGER CHECK (share IS NULL OR share >= 0),
+    UNIQUE (dispatch_id, project_id),
+    UNIQUE (dispatch_id, demand_id)
+);
+
+-- One worker attempt against one dispatch.
+-- status:
+--   dispatched - no terminal receipt booked yet
+--   succeeded  - its success receipt was accepted
+--   failed     - its explicit failure receipt was accepted
+--   superseded - another attempt on the same dispatch won
+--   cancelled  - the dispatch was voided / result invalidated
+CREATE TABLE IF NOT EXISTS attempts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id     INTEGER NOT NULL REFERENCES batches(id),
+    dispatch_id  INTEGER NOT NULL REFERENCES dispatches(id),
+    worker       TEXT    NOT NULL,
+    status       TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL,
+    UNIQUE (batch_id, dispatch_id, worker),
+    CHECK (status IN
+        ('dispatched', 'succeeded', 'failed', 'superseded', 'cancelled'))
+);
+
+-- Immutable worker receipts.  `idempotency_key` is unique per attempt, and
+-- uq_receipts_success_per_dispatch makes a second accepted success on the
+-- same dispatch impossible even if the worker retries with another key.
+CREATE TABLE IF NOT EXISTS receipts (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_id       INTEGER NOT NULL REFERENCES attempts(id),
+    dispatch_id      INTEGER NOT NULL REFERENCES dispatches(id),
+    batch_id         INTEGER NOT NULL REFERENCES batches(id),
+    outcome          TEXT    NOT NULL,
+    idempotency_key  TEXT    NOT NULL,
+    charged          INTEGER,
+    allocations      TEXT,
+    message          TEXT,
+    received_at      TEXT    NOT NULL,
+    CHECK (outcome IN ('success', 'failure')),
+    CHECK ((outcome = 'success' AND charged >= 0)
+        OR (outcome = 'failure' AND charged IS NULL)),
+    UNIQUE (attempt_id, idempotency_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_receipts_success_per_dispatch
+    ON receipts(dispatch_id)
+    WHERE outcome = 'success';
+
+-- Accepted frame results.  At most one live result per frame.  An
+-- invalidated result is never handed to new requests again, but deliveries
+-- and charges already made remain untouched.
+CREATE TABLE IF NOT EXISTS results (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    frame_id        INTEGER NOT NULL REFERENCES frames(id),
+    batch_id        INTEGER NOT NULL REFERENCES batches(id),
+    dispatch_id     INTEGER NOT NULL REFERENCES dispatches(id),
+    receipt_id      INTEGER NOT NULL UNIQUE REFERENCES receipts(id),
+    cost            INTEGER NOT NULL CHECK (cost >= 0),
+    state           TEXT    NOT NULL,
+    created_at      TEXT    NOT NULL,
+    invalidated_at  TEXT,
+    CHECK (state IN ('available', 'invalidated'))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_results_live_per_frame
+    ON results(frame_id)
+    WHERE state = 'available';
+
+CREATE INDEX IF NOT EXISTS idx_results_frame
+    ON results(frame_id, id);
+
+-- A result handed to one demand.  `charged` is the payer's frozen share for
+-- paid demands and 0 for free reuse / late joiners.  Never rewritten.
+CREATE TABLE IF NOT EXISTS deliveries (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    result_id    INTEGER NOT NULL REFERENCES results(id),
+    demand_id    INTEGER NOT NULL REFERENCES demands(id),
+    project_id   INTEGER NOT NULL REFERENCES projects(id),
+    batch_id     INTEGER NOT NULL REFERENCES batches(id),
+    dispatch_id  INTEGER NOT NULL REFERENCES dispatches(id),
+    charged      INTEGER NOT NULL CHECK (charged >= 0),
+    delivered_at TEXT    NOT NULL,
+    revoked_at   TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_deliveries_live_demand
+    ON deliveries(demand_id)
+    WHERE revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_project
+    ON deliveries(project_id, id);
+
+-- Append-only charge ledger.  One row per frozen payer per settled success.
+-- This is the authoritative source for "who was charged what, and why".
+CREATE TABLE IF NOT EXISTS charges (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id   INTEGER NOT NULL REFERENCES projects(id),
+    batch_id     INTEGER NOT NULL REFERENCES batches(id),
+    dispatch_id  INTEGER NOT NULL REFERENCES dispatches(id),
+    receipt_id   INTEGER NOT NULL REFERENCES receipts(id),
+    demand_id    INTEGER NOT NULL REFERENCES demands(id),
+    amount       INTEGER NOT NULL CHECK (amount >= 0),
+    reason       TEXT    NOT NULL,
+    created_at   TEXT    NOT NULL,
+    UNIQUE (dispatch_id, project_id),
+    CHECK (reason = 'payer-settlement')
+);
+
+CREATE INDEX IF NOT EXISTS idx_charges_project
+    ON charges(project_id, id);
+CREATE INDEX IF NOT EXISTS idx_charges_dispatch
+    ON charges(dispatch_id);
+
+-- Monotonic event log of every state transition, useful for operators and
+-- for reconstructing history.
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity      TEXT    NOT NULL,
+    entity_id   INTEGER NOT NULL,
+    action      TEXT    NOT NULL,
+    detail      TEXT,
+    created_at  TEXT    NOT NULL
+);
+
+-- One current batch per frame while work is pending.  Removed when a batch
+-- succeeds with no pending work, or when no demands remain.
+CREATE TABLE IF NOT EXISTS frame_work (
+    frame_id    INTEGER PRIMARY KEY REFERENCES frames(id),
+    batch_id    INTEGER NOT NULL REFERENCES batches(id),
+    updated_at  TEXT    NOT NULL
+);
