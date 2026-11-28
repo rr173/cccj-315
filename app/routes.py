@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
 from . import models
+from .errors import ApiError
 from .review import ReviewService
 from .service import SchedulingService
 
@@ -641,3 +642,178 @@ def submit_compositing_receipt(
 
 
 __all__ = ["router"]
+
+
+# ------------------------------------------------------------------ funding
+
+
+@router.post(
+    "/funding-pools",
+    response_model=models.FundingPoolOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["funding"],
+)
+def create_funding_pool(
+    payload: models.FundingPoolCreate,
+    service: SchedulingService = Depends(get_service),
+) -> models.FundingPoolOut:
+    return service.create_funding_pool(payload)
+
+
+@router.get(
+    "/funding-pools", response_model=list[models.FundingPoolOut], tags=["funding"]
+)
+def list_funding_pools(
+    service: SchedulingService = Depends(get_service),
+) -> list[models.FundingPoolOut]:
+    return service.list_funding_pools()
+
+
+@router.get(
+    "/funding-pools/{pool_id}",
+    response_model=models.FundingPoolDetailOut,
+    tags=["funding"],
+)
+def get_funding_pool(
+    pool_id: int, service: SchedulingService = Depends(get_service)
+) -> models.FundingPoolDetailOut:
+    return service.get_funding_pool(pool_id)
+
+
+@router.post(
+    "/funding-pools/{pool_id}/credit",
+    response_model=models.FundingPoolOut,
+    tags=["funding"],
+)
+def credit_funding_pool(
+    pool_id: int,
+    payload: models.FundingCreditIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.FundingPoolOut:
+    return service.credit_funding_pool(pool_id, payload)
+
+
+@router.post(
+    "/funding-pools/{pool_id}/withdraw",
+    response_model=models.FundingPoolOut,
+    tags=["funding"],
+)
+def withdraw_funding_pool(
+    pool_id: int,
+    payload: models.FundingWithdrawIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.FundingPoolOut:
+    return service.withdraw_funding_pool(pool_id, payload)
+
+
+@router.put(
+    "/funding-pools/{pool_id}/projects",
+    response_model=models.FundingPoolOut,
+    tags=["funding"],
+)
+def set_funding_pool_projects(
+    pool_id: int,
+    payload: models.FundingPoolProjectsIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.FundingPoolOut:
+    return service.set_funding_pool_projects(pool_id, payload)
+
+
+@router.get(
+    "/funding-pools/{pool_id}/entries",
+    response_model=list[models.FundingEntryOut],
+    tags=["funding"],
+)
+def list_funding_entries(
+    pool_id: int, service: SchedulingService = Depends(get_service)
+) -> list[models.FundingEntryOut]:
+    return service.funding_entries(pool_id)
+
+
+@router.put(
+    "/batches/{batch_id}/budget",
+    response_model=models.BatchBudgetOut,
+    tags=["funding"],
+)
+def set_batch_budget(
+    batch_id: int,
+    payload: models.BatchBudgetIn,
+    service: SchedulingService = Depends(get_service),
+) -> models.BatchBudgetOut:
+    return service.set_batch_budget(batch_id, payload)
+
+
+@router.get(
+    "/batches/{batch_id}/budget",
+    response_model=models.BatchBudgetOut,
+    tags=["funding"],
+)
+def get_batch_budget(
+    batch_id: int, service: SchedulingService = Depends(get_service)
+) -> models.BatchBudgetOut:
+    return service.get_batch_budget(batch_id)
+
+
+@router.get(
+    "/dispatches/{dispatch_id}/budget",
+    response_model=models.DispatchBudgetOut,
+    responses={404: {"description": "dispatch is uncapped"}},
+    tags=["funding"],
+)
+def get_dispatch_budget(
+    dispatch_id: int, service: SchedulingService = Depends(get_service)
+) -> models.DispatchBudgetOut:
+    budget = service.dispatch_budget(dispatch_id)
+    if budget is None:
+        raise ApiError(
+            404,
+            "dispatch_uncapped",
+            "this dispatch has no funding budget",
+            {"dispatch_id": dispatch_id},
+        )
+    return budget
+
+
+@router.get(
+    "/dispatches/{dispatch_id}/funding",
+    response_model=list[models.FundingSourceOut],
+    tags=["funding"],
+)
+def dispatch_funding(
+    dispatch_id: int, service: SchedulingService = Depends(get_service)
+) -> list[models.FundingSourceOut]:
+    return service.dispatch_funding_sources(dispatch_id)
+
+
+@router.get(
+    "/funding-guarantees",
+    response_model=list[models.GuaranteeOut],
+    tags=["funding"],
+)
+def list_funding_guarantees(
+    state_filter: Literal["held", "charged", "released"] | None = Query(
+        default=None, alias="state"
+    ),
+    project_id: int | None = None,
+    dispatch_id: int | None = None,
+    service: SchedulingService = Depends(get_service),
+) -> list[models.GuaranteeOut]:
+    return service.funding_guarantees(
+        state=state_filter, project_id=project_id, dispatch_id=dispatch_id
+    )
+
+
+@router.get(
+    "/funding-deductions",
+    response_model=list[models.FundingDeductionOut],
+    tags=["funding"],
+)
+def list_funding_deductions(
+    pool_id: int | None = None,
+    project_id: int | None = None,
+    dispatch_id: int | None = None,
+    service: SchedulingService = Depends(get_service),
+) -> list[models.FundingDeductionOut]:
+    return service.funding_deductions(
+        pool_id=pool_id, project_id=project_id, dispatch_id=dispatch_id
+    )

@@ -664,3 +664,134 @@ class ReviewPackageOut(_Model):
     final_product: ReviewPackageProductOut
     sources: list[ReviewPackageSourceOut]
     products: list[ReviewPackageProductOut]
+
+
+# ------------------------------------------------------------------- funding
+
+
+class FundingPoolCreate(_Model):
+    name: str = Field(min_length=1, max_length=200)
+    # Initial balance in integer cents (finance registers the pool).
+    balance: StrictInt = Field(ge=0)
+    # Projects this pool may finance.  Empty means it can finance none.
+    project_ids: list[int] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("name")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("project_ids")
+    @classmethod
+    def _unique_projects(cls, value: list[int]) -> list[int]:
+        return sorted(set(value))
+
+
+class FundingCreditIn(_Model):
+    amount: StrictInt = Field(gt=0)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class FundingWithdrawIn(_Model):
+    amount: StrictInt = Field(gt=0)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class FundingPoolProjectsIn(_Model):
+    # Full replacement of the pool's eligible projects.
+    project_ids: list[int] = Field(default_factory=list, max_length=1000)
+
+    @field_validator("project_ids")
+    @classmethod
+    def _unique_projects(cls, value: list[int]) -> list[int]:
+        return sorted(set(value))
+
+
+class BatchBudgetIn(_Model):
+    # Overall cost ceiling the producer commits to for this pending batch.
+    cost_limit: StrictInt = Field(ge=0)
+
+
+class FundingPoolOut(_Model):
+    id: int
+    name: str
+    # Balance finance can still allocate; held guarantees are not deducted
+    # here (see `available` on the pool detail for the guarantee-aware view).
+    balance: int
+    project_ids: list[int]
+    created_at: str
+    updated_at: str
+
+
+class FundingPoolDetailOut(_Model):
+    pool: FundingPoolOut
+    # Cents already committed to in-flight guarantees, broken out.
+    held: int
+    # balance - held (>= 0 because guarantees are only accepted when covered).
+    available: int
+    held_guarantees: list["GuaranteeOut"] = Field(default_factory=list)
+
+
+class GuaranteeOut(_Model):
+    guarantee_id: int
+    dispatch_id: int
+    batch_id: int
+    project_id: int
+    amount: int
+    state: str
+    created_at: str
+    updated_at: str
+
+
+class FundingSourceOut(_Model):
+    pool_id: int
+    pool_name: str
+    project_id: int
+    amount: int
+
+
+class FundingDeductionOut(_Model):
+    deduction_id: int
+    pool_id: int
+    pool_name: str
+    dispatch_id: int
+    batch_id: int
+    project_id: int
+    demand_id: int
+    receipt_id: int
+    amount: int
+    created_at: str
+
+
+class BatchBudgetOut(_Model):
+    batch_id: int
+    cost_limit: int
+    created_at: str
+    updated_at: str
+
+
+class DispatchBudgetOut(_Model):
+    dispatch_id: int
+    cost_limit: int
+    created_at: str
+
+
+class FundingEntryOut(_Model):
+    entry_id: int
+    pool_id: int
+    amount: int
+    kind: str
+    ref_kind: str | None = None
+    ref_id: int | None = None
+    note: str | None = None
+    created_at: str
+
+
+class FundingPoolsOut(_Model):
+    pools: list[FundingPoolOut]
+
+
+FundingPoolDetailOut.model_rebuild()

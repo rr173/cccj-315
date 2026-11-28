@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from .db import Database
 from .errors import ApiError, conflict, not_found
-from . import models
+from . import funding, models
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a circular import
     from .review import ReviewService
@@ -216,6 +216,368 @@ class SchedulingService:
         # Optional hook so render-result invalidation also invalidates the
         # inputs of unpublished review orders, inside the same transaction.
         self.review_service = review_service
+
+    # --------------------------------------------------------------- funding
+    #
+    # Finance registers integer-cent pools, each eligible for an explicit set
+    # of projects, and credits / withdraws balances.  A producer may cap the
+    # cost of a still-pending batch; dispatching such a batch creates one
+    # held guarantee per payer project (its equal share of the cap) and the
+    # whole active guarantee set is re-solved against pool balances.  Nothing
+    # is deducted until a success receipt is accepted.  Uncapped batches never
+    # touch this machinery and keep the original behaviour exactly.
+
+    def _batch_budget(
+        self, conn: sqlite3.Connection, batch_id: int
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM batch_budgets WHERE batch_id = ?", (batch_id,)
+        ).fetchone()
+
+    def _pool_rows(self, conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute("SELECT * FROM funding_pools ORDER BY id").fetchall()
+
+    def _pool_projects(
+        self, conn: sqlite3.Connection, pool_id: int
+    ) -> list[int]:
+        return [
+            row["project_id"]
+            for row in conn.execute(
+                "SELECT project_id FROM funding_pool_projects"
+                " WHERE pool_id = ? ORDER BY project_id",
+                (pool_id,),
+            ).fetchall()
+        ]
+
+    def _pool_out(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> models.FundingPoolOut:
+        return models.FundingPoolOut(
+            id=row["id"],
+            name=row["name"],
+            balance=row["balance"],
+            project_ids=self._pool_projects(conn, row["id"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _held_by_pool(self, conn: sqlite3.Connection) -> dict[int, int]:
+        """Held guarantee cents currently sourced from each pool."""
+        rows = conn.execute(
+            "SELECT s.pool_id, COALESCE(SUM(s.amount), 0) AS held"
+            " FROM dispatch_funding_sources s"
+            " JOIN funding_guarantees g"
+            "   ON g.dispatch_id = s.dispatch_id AND g.project_id = s.project_id"
+            " WHERE g.state = 'held'"
+            " GROUP BY s.pool_id"
+        ).fetchall()
+        return {row["pool_id"]: row["held"] for row in rows}
+
+    def _active_guarantee_demands(
+        self, conn: sqlite3.Connection
+    ) -> dict[int, int]:
+        """Total held guarantee per project across all in-flight dispatches."""
+        rows = conn.execute(
+            "SELECT project_id, COALESCE(SUM(amount), 0) AS amount"
+            " FROM funding_guarantees WHERE state = 'held'"
+            " GROUP BY project_id"
+        ).fetchall()
+        return {row["project_id"]: row["amount"] for row in rows}
+
+    def _capacity_projection(
+        self, conn: sqlite3.Connection
+    ) -> tuple[dict[int, int], dict[int, set[int]]]:
+        """Pool capacities and eligibility for a feasibility check.
+
+        Balances are the real ledger balances.  Held guarantees have *not*
+        been deducted yet, so a balance must cover every in-flight guarantee
+        sourced from that pool; the max-flow over the whole active set is what
+        prevents the same cent from backing two guarantees.  A top-up simply
+        raises the balance and makes a previously rejected claim affordable.
+        """
+        capacities: dict[int, int] = {}
+        eligible: dict[int, set[int]] = {}
+        for pool in self._pool_rows(conn):
+            capacities[pool["id"]] = pool["balance"]
+            for project_id in self._pool_projects(conn, pool["id"]):
+                eligible.setdefault(project_id, set()).add(pool["id"])
+        return capacities, eligible
+
+    def _solve_active(
+        self,
+        conn: sqlite3.Connection,
+        extra_demands: dict[int, int] | None = None,
+    ) -> tuple[dict[int, list[tuple[int, int]]], int]:
+        """Re-solve all in-flight guarantees plus optional prospective demand.
+
+        Returns the per-project allocation and the uncovered deficit.  The
+        ``extra_demands`` are the prospective per-project guarantees of the
+        dispatch currently being claimed (not yet persisted).
+        """
+        demands = self._active_guarantee_demands(conn)
+        for project, amount in (extra_demands or {}).items():
+            demands[project] = demands.get(project, 0) + amount
+        capacities, eligible = self._capacity_projection(conn)
+        return funding.solve(demands, capacities, eligible)
+
+    @staticmethod
+    def _freeze_split(
+        cost_limit: int, project_ids: Sequence[int]
+    ) -> list[tuple[int, int]]:
+        """Per-project guarantee amounts: equal split, remainder to low ids."""
+        return _split_cost(cost_limit, project_ids)
+
+    def _guarantee_feasible(
+        self,
+        conn: sqlite3.Connection,
+        batch: sqlite3.Row,
+        budget: sqlite3.Row,
+        waiting: Sequence[sqlite3.Row],
+    ) -> bool:
+        """Would claiming ``batch`` now fit every in-flight guarantee?
+
+        Evaluated for one specific set of payer projects (the demands that
+        would be frozen at this claim).  It does not mutate state.
+        """
+        project_ids = sorted({d["project_id"] for d in waiting})
+        if not project_ids:
+            return True
+        split = self._freeze_split(budget["cost_limit"], project_ids)
+        extra = {project: amount for project, amount in split}
+        _, deficit = self._solve_active(conn, extra_demands=extra)
+        return deficit == 0
+
+    def _freeze_dispatch_budget(
+        self,
+        conn: sqlite3.Connection,
+        batch: sqlite3.Row,
+        dispatch_id: int,
+        budget: sqlite3.Row,
+        at: str,
+    ) -> None:
+        """Freeze a capped batch's cost limit and its held guarantees."""
+        conn.execute(
+            "INSERT INTO dispatch_budgets (dispatch_id, cost_limit, created_at)"
+            " VALUES (?, ?, ?)",
+            (dispatch_id, budget["cost_limit"], at),
+        )
+        payers = conn.execute(
+            "SELECT project_id FROM dispatch_payers"
+            " WHERE dispatch_id = ? ORDER BY project_id",
+            (dispatch_id,),
+        ).fetchall()
+        project_ids = [row["project_id"] for row in payers]
+        for project_id, amount in self._freeze_split(
+            budget["cost_limit"], project_ids
+        ):
+            conn.execute(
+                "INSERT INTO funding_guarantees"
+                " (dispatch_id, project_id, amount, state, created_at, updated_at)"
+                " VALUES (?, ?, ?, 'held', ?, ?)",
+                (dispatch_id, project_id, amount, at, at),
+            )
+        # Re-solve the whole active set (including the guarantees just
+        # inserted) and store concrete sources.  If it is infeasible the
+        # conflict rolls back this whole claim.
+        allocation, deficit = self._solve_active(conn)
+        if deficit != 0:
+            raise conflict(
+                "funding_insufficient",
+                "the funding pools cannot simultaneously guarantee this"
+                " dispatch and all in-flight dispatches",
+                dispatch_id=dispatch_id,
+                batch_id=batch["id"],
+                cost_limit=budget["cost_limit"],
+                deficit=deficit,
+            )
+        self._store_sources(conn, allocation, at)
+
+    def _store_sources(
+        self,
+        conn: sqlite3.Connection,
+        allocation: dict[int, list[tuple[int, int]]],
+        at: str,
+    ) -> None:
+        """Persist a freshly solved source assignment for all held guarantees.
+
+        Only held guarantees are (re)written; charged / released guarantees
+        keep their historical source rows untouched.  Per project the supplies
+        are spread over that project's held dispatch guarantees in dispatch
+        id order.
+        """
+        conn.execute(
+            "DELETE FROM dispatch_funding_sources WHERE (dispatch_id, project_id)"
+            " IN (SELECT dispatch_id, project_id FROM funding_guarantees"
+            "     WHERE state = 'held')"
+        )
+        for project_id, supplies in allocation.items():
+            needs = [
+                (row["dispatch_id"], row["amount"])
+                for row in conn.execute(
+                    "SELECT dispatch_id, amount FROM funding_guarantees"
+                    " WHERE project_id = ? AND state = 'held'"
+                    " ORDER BY dispatch_id",
+                    (project_id,),
+                ).fetchall()
+            ]
+            for dispatch_id, pool_id, amount in funding.distribute(needs, supplies):
+                conn.execute(
+                    "INSERT INTO dispatch_funding_sources"
+                    " (dispatch_id, project_id, pool_id, amount, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (dispatch_id, project_id, pool_id, amount, at),
+                )
+
+    def _release_dispatch_guarantees(
+        self, conn: sqlite3.Connection, dispatch_id: int, at: str
+    ) -> None:
+        """Clear a failed / timed-out dispatch's promise and re-solve."""
+        held = conn.execute(
+            "SELECT * FROM funding_guarantees"
+            " WHERE dispatch_id = ? AND state = 'held'",
+            (dispatch_id,),
+        ).fetchall()
+        if not held:
+            return
+        conn.execute(
+            "UPDATE funding_guarantees SET state = 'released', updated_at = ?"
+            " WHERE dispatch_id = ? AND state = 'held'",
+            (at, dispatch_id),
+        )
+        conn.execute(
+            "DELETE FROM dispatch_funding_sources WHERE dispatch_id = ?",
+            (dispatch_id,),
+        )
+        _event(
+            conn,
+            "dispatch",
+            dispatch_id,
+            "funding_released",
+            {"released": [g["project_id"] for g in held]},
+            at,
+        )
+        # Freed capacity may now be reassigned; re-solve the remaining set.
+        allocation, _ = self._solve_active(conn)
+        self._store_sources(conn, allocation, at)
+
+    def _settle_funding(
+        self,
+        conn: sqlite3.Connection,
+        dispatch: sqlite3.Row,
+        allocations: Sequence[tuple[int, int]],
+        receipt_id: int,
+        at: str,
+    ) -> None:
+        """Deduct the actual charges from the sources frozen at claim time."""
+        held = conn.execute(
+            "SELECT * FROM funding_guarantees"
+            " WHERE dispatch_id = ? AND state = 'held' ORDER BY project_id",
+            (dispatch_id := dispatch["id"],),
+        ).fetchall()
+        by_project = {row["project_id"]: row for row in held}
+        for project_id, amount in allocations:
+            guarantee = by_project.get(project_id)
+            if guarantee is None:
+                # Uncapped payer on a capped dispatch cannot happen: the
+                # payer snapshot is frozen together with the budget.  Treat a
+                # missing guarantee as a zero guarantee, so a zero charge is
+                # still fine and a positive one rolls the transaction back.
+                if amount != 0:
+                    raise conflict(
+                        "funding_guarantee_missing",
+                        "the dispatch has no guarantee for a charged project",
+                        dispatch_id=dispatch_id,
+                        project_id=project_id,
+                    )
+                continue
+            if amount > guarantee["amount"]:
+                raise conflict(
+                    "funding_guarantee_insufficient",
+                    "the charge exceeds the frozen guarantee for this project",
+                    dispatch_id=dispatch_id,
+                    project_id=project_id,
+                    guaranteed=guarantee["amount"],
+                    charged=amount,
+                )
+            demand = conn.execute(
+                "SELECT demand_id FROM dispatch_payers"
+                " WHERE dispatch_id = ? AND project_id = ?",
+                (dispatch_id, project_id),
+            ).fetchone()
+            sources = conn.execute(
+                "SELECT * FROM dispatch_funding_sources"
+                " WHERE dispatch_id = ? AND project_id = ? ORDER BY pool_id",
+                (dispatch_id, project_id),
+            ).fetchall()
+            remaining = amount
+            for source in sources:
+                if remaining <= 0:
+                    break
+                take = min(remaining, source["amount"])
+                if take <= 0:
+                    continue
+                # Deduct exactly the frozen slice.  The global invariant is
+                # sum(held sources per pool) <= balance, and every pool is
+                # debited once per charged source, so no balance can go
+                # negative here (the UPDATE would raise if it somehow did).
+                conn.execute(
+                    "UPDATE funding_pools SET balance = balance - ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (take, at, source["pool_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO funding_entries"
+                    " (pool_id, amount, kind, ref_kind, ref_id, note, created_at)"
+                    " VALUES (?, ?, 'charge', 'dispatch', ?, NULL, ?)",
+                    (source["pool_id"], -take, dispatch_id, at),
+                )
+                conn.execute(
+                    "INSERT INTO funding_deductions"
+                    " (pool_id, dispatch_id, project_id, demand_id, receipt_id,"
+                    "  amount, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        source["pool_id"],
+                        dispatch_id,
+                        project_id,
+                        demand["demand_id"],
+                        receipt_id,
+                        take,
+                        at,
+                    ),
+                )
+                remaining -= take
+            if remaining > 0:
+                raise conflict(
+                    "funding_guarantee_insufficient",
+                    "the frozen funding sources cannot cover the charge",
+                    dispatch_id=dispatch_id,
+                    project_id=project_id,
+                    uncovered=remaining,
+                )
+            conn.execute(
+                "UPDATE funding_guarantees SET state = 'charged', updated_at = ?"
+                " WHERE id = ?",
+                (at, guarantee["id"]),
+            )
+        conn.execute(
+            "DELETE FROM dispatch_funding_sources WHERE dispatch_id = ?",
+            (dispatch_id,),
+        )
+        _event(
+            conn,
+            "dispatch",
+            dispatch_id,
+            "funding_settled",
+            {
+                "receipt_id": receipt_id,
+                "allocations": [
+                    {"project_id": project_id, "amount": amount}
+                    for project_id, amount in allocations
+                ],
+            },
+            at,
+        )
 
     # ------------------------------------------------------------- projects
 
@@ -731,7 +1093,15 @@ class SchedulingService:
     def _create_dispatch(
         self, conn: sqlite3.Connection, batch: sqlite3.Row, worker: str, at: str
     ) -> tuple[int, int, int]:
-        """Create one dispatch generation for a batch and freeze its payers."""
+        """Create one dispatch generation for a batch and freeze its payers.
+
+        A batch with a producer-set cost limit additionally freezes that limit
+        into this dispatch and records one held funding guarantee per payer
+        project (its share of the limit under the ordinary equal-split rule).
+        All in-flight guarantees are then re-solved together; if the pools
+        cannot simultaneously cover them the conflict rolls the whole
+        transaction back, so a dispatch never exists without its promise.
+        """
         waiting = self._claimable_demands(conn, batch["id"])
         attempt_no = batch["attempt_seq"] + 1
         cur = conn.execute(
@@ -758,6 +1128,9 @@ class SchedulingService:
                 " updated_at = ? WHERE id = ?",
                 (dispatch_id, at, demand["id"]),
             )
+        budget = self._batch_budget(conn, batch["id"])
+        if budget is not None:
+            self._freeze_dispatch_budget(conn, batch, dispatch_id, budget, at)
         cur = conn.execute(
             "INSERT INTO attempts"
             " (batch_id, dispatch_id, worker, status, created_at, updated_at)"
@@ -807,22 +1180,37 @@ class SchedulingService:
                 # Batches with a live reservation are protected: they may only
                 # be dispatched through the reservation claim, never through an
                 # ordinary claim.
-                batch = conn.execute(
+                candidates = conn.execute(
                     "SELECT b.* FROM batches b"
                     " WHERE b.status IN ('queued','failed')"
                     " AND NOT EXISTS ("
                     "     SELECT 1 FROM reservations r"
                     "     WHERE r.batch_id = b.id"
                     "     AND r.status IN ('confirmed','claimed'))"
-                    " ORDER BY b.id LIMIT 1"
-                ).fetchone()
-                if batch is None:
+                    " ORDER BY b.id"
+                ).fetchall()
+                if not candidates:
                     return None
 
-                waiting = self._claimable_demands(conn, batch["id"])
-                if not waiting:
-                    self._normalise_empty_batch(conn, batch["id"], at)
-                    continue
+                dispatched = None
+                for batch in candidates:
+                    waiting = self._claimable_demands(conn, batch["id"])
+                    if not waiting:
+                        self._normalise_empty_batch(conn, batch["id"], at)
+                        continue
+                    # An ordinary claim skips a capped batch whose guarantee
+                    # cannot be met right now; it stays queued for a later
+                    # claim (possibly after finance tops the pool up).
+                    budget = self._batch_budget(conn, batch["id"])
+                    if budget is not None and not self._guarantee_feasible(
+                        conn, batch, budget, waiting
+                    ):
+                        continue
+                    dispatched = (batch, waiting)
+                    break
+                if dispatched is None:
+                    return None
+                batch, _ = dispatched
 
                 dispatch_id, attempt_id, attempt_no = self._create_dispatch(
                     conn, batch, worker, at
@@ -1120,6 +1508,9 @@ class SchedulingService:
             "UPDATE dispatches SET status = 'void', voided_at = ? WHERE id = ?",
             (at, dispatch["id"]),
         )
+        # A cleared (explicitly failed) dispatch gives its funding promise
+        # back before any later work is judged against the pools.
+        self._release_dispatch_guarantees(conn, dispatch["id"], at)
 
         # Demands that still need the frame stay attached to the batch and are
         # simply picked up by the next dispatch.  They are *not* put back into
@@ -1195,6 +1586,26 @@ class SchedulingService:
                 dispatch_id=dispatch["id"],
             )
         allocations = _split_cost(cost, [p["project_id"] for p in payers])
+
+        # A capped dispatch guarantees at most its frozen cost limit.  A
+        # receipt above that limit is refused outright: no receipt is stored,
+        # nothing is charged, and the dispatch stays active so the work can
+        # still be reported within budget.  (Re-sending the same over-limit
+        # receipt produces the same answer and still charges nothing.)
+        dispatch_budget = conn.execute(
+            "SELECT * FROM dispatch_budgets WHERE dispatch_id = ?",
+            (dispatch["id"],),
+        ).fetchone()
+        if dispatch_budget is not None and cost > dispatch_budget["cost_limit"]:
+            raise conflict(
+                "receipt_exceeds_budget",
+                "the receipt cost exceeds the batch's guaranteed cost limit;"
+                " nothing was charged and the dispatch remains active",
+                dispatch_id=dispatch["id"],
+                cost_limit=dispatch_budget["cost_limit"],
+                charged=cost,
+            )
+
         allocation_rows = [
             {"project_id": project_id, "amount": amount}
             for project_id, amount in allocations
@@ -1244,6 +1655,13 @@ class SchedulingService:
                     at,
                 ),
             )
+
+        # Real money leaves the pools only now: the actual charge (split by
+        # the ordinary rule) is deducted from the sources frozen at claim
+        # time, and these guarantees leave the active promise set.  Other
+        # in-flight guarantees are untouched.
+        if dispatch_budget is not None:
+            self._settle_funding(conn, dispatch, allocations, receipt_id, at)
 
         batch = conn.execute(
             "SELECT * FROM batches WHERE id = ?", (dispatch["batch_id"],)
@@ -2524,6 +2942,7 @@ class SchedulingService:
             "UPDATE dispatches SET status = 'void', voided_at = ? WHERE id = ?",
             (at, dispatch["id"]),
         )
+        self._release_dispatch_guarantees(conn, dispatch["id"], at)
         demands = conn.execute(
             "SELECT id FROM demands WHERE batch_id = ?"
             " AND status IN ('waiting','claimed')",
@@ -2630,6 +3049,24 @@ class SchedulingService:
                     " reservation was released",
                     reservation_id=reservation_id,
                 )
+            # Capacity is guaranteed independently of funding: a reservation
+            # never pre-guarantees costs.  If the producer capped this batch,
+            # finance may have topped the pools up since the booking; the
+            # guarantee is checked here, at the reserved start slot.  If it is
+            # still not affordable the reservation is left untouched so the
+            # claim can be retried later in the original cell.
+            budget = self._batch_budget(conn, batch["id"])
+            if budget is not None and not self._guarantee_feasible(
+                conn, batch, budget, self._claimable_demands(conn, batch["id"])
+            ):
+                raise conflict(
+                    "funding_insufficient",
+                    "the funding pools cannot yet guarantee this capped batch;"
+                    " the reservation remains claimable at its start slot",
+                    reservation_id=reservation_id,
+                    batch_id=batch["id"],
+                    cost_limit=budget["cost_limit"],
+                )
             dispatch_id, attempt_id, attempt_no = self._create_dispatch(
                 conn, batch, workstation, at
             )
@@ -2713,3 +3150,518 @@ class SchedulingService:
             {"dispatch_id": dispatch_id, "receipt_id": receipt_id},
             at,
         )
+
+    # ------------------------------------------------------- funding: finance
+
+    def create_funding_pool(
+        self, payload: models.FundingPoolCreate
+    ) -> models.FundingPoolOut:
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM funding_pools WHERE name = ?", (payload.name,)
+            ).fetchone()
+            if existing is not None:
+                raise conflict(
+                    "funding_pool_name_taken",
+                    f"funding pool {payload.name!r} already exists",
+                    pool_id=existing["id"],
+                )
+            self._require_projects(conn, payload.project_ids)
+            at = _now()
+            cur = conn.execute(
+                "INSERT INTO funding_pools (name, balance, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (payload.name, payload.balance, at, at),
+            )
+            pool_id = int(cur.lastrowid)
+            for project_id in payload.project_ids:
+                conn.execute(
+                    "INSERT INTO funding_pool_projects"
+                    " (pool_id, project_id, created_at) VALUES (?, ?, ?)",
+                    (pool_id, project_id, at),
+                )
+            if payload.balance:
+                conn.execute(
+                    "INSERT INTO funding_entries"
+                    " (pool_id, amount, kind, ref_kind, ref_id, note, created_at)"
+                    " VALUES (?, ?, 'credit', NULL, NULL, 'initial', ?)",
+                    (pool_id, payload.balance, at),
+                )
+            _event(
+                conn,
+                "funding_pool",
+                pool_id,
+                "created",
+                {
+                    "name": payload.name,
+                    "balance": payload.balance,
+                    "project_ids": payload.project_ids,
+                },
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+            ).fetchone()
+            return self._pool_out(conn, row)
+
+    def _require_projects(
+        self, conn: sqlite3.Connection, project_ids: Sequence[int]
+    ) -> None:
+        for project_id in project_ids:
+            _row_or_404(
+                conn.execute(
+                    "SELECT id FROM projects WHERE id = ?", (project_id,)
+                ).fetchone(),
+                "project",
+                project_id,
+            )
+
+    def list_funding_pools(self) -> list[models.FundingPoolOut]:
+        with self.db.transaction() as conn:
+            return [self._pool_out(conn, row) for row in self._pool_rows(conn)]
+
+    def get_funding_pool(self, pool_id: int) -> models.FundingPoolDetailOut:
+        with self.db.transaction() as conn:
+            row = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+                ).fetchone(),
+                "funding_pool",
+                pool_id,
+            )
+            held = self._held_by_pool(conn).get(pool_id, 0)
+            # One row per (guarantee, this pool), with the amount *this* pool
+            # actually backs so a shared guarantee is never counted twice.
+            guarantees = conn.execute(
+                "SELECT g.id, g.dispatch_id, g.project_id, g.state,"
+                " g.created_at, g.updated_at, d.batch_id,"
+                " COALESCE(SUM(s.amount), 0) AS amount"
+                " FROM funding_guarantees g"
+                " JOIN dispatch_funding_sources s"
+                "   ON s.dispatch_id = g.dispatch_id"
+                "  AND s.project_id = g.project_id"
+                " JOIN dispatches d ON d.id = g.dispatch_id"
+                " WHERE s.pool_id = ? AND g.state = 'held'"
+                " GROUP BY g.id ORDER BY g.dispatch_id, g.project_id",
+                (pool_id,),
+            ).fetchall()
+            return models.FundingPoolDetailOut(
+                pool=self._pool_out(conn, row),
+                held=held,
+                available=row["balance"] - held,
+                held_guarantees=[
+                    models.GuaranteeOut(
+                        guarantee_id=g["id"],
+                        dispatch_id=g["dispatch_id"],
+                        batch_id=g["batch_id"],
+                        project_id=g["project_id"],
+                        amount=g["amount"],
+                        state=g["state"],
+                        created_at=g["created_at"],
+                        updated_at=g["updated_at"],
+                    )
+                    for g in guarantees
+                ],
+            )
+
+    def credit_funding_pool(
+        self, pool_id: int, payload: models.FundingCreditIn
+    ) -> models.FundingPoolOut:
+        with self.db.transaction() as conn:
+            pool = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+                ).fetchone(),
+                "funding_pool",
+                pool_id,
+            )
+            at = _now()
+            conn.execute(
+                "UPDATE funding_pools SET balance = balance + ?, updated_at = ?"
+                " WHERE id = ?",
+                (payload.amount, at, pool_id),
+            )
+            conn.execute(
+                "INSERT INTO funding_entries"
+                " (pool_id, amount, kind, ref_kind, ref_id, note, created_at)"
+                " VALUES (?, ?, 'credit', NULL, NULL, ?, ?)",
+                (pool_id, payload.amount, payload.note, at),
+            )
+            _event(
+                conn,
+                "funding_pool",
+                pool_id,
+                "credited",
+                {"amount": payload.amount, "note": payload.note},
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+            ).fetchone()
+            return self._pool_out(conn, row)
+
+    def withdraw_funding_pool(
+        self, pool_id: int, payload: models.FundingWithdrawIn
+    ) -> models.FundingPoolOut:
+        """Withdraw unused capacity without breaking live guarantees.
+
+        Guarantees are not deductions yet, but every held guarantee must stay
+        coverable by eligible balances afterwards.  Rather than a static
+        per-pool floor, the whole active set is re-solved against the reduced
+        balance: a withdrawal that would strand any in-flight promise is
+        refused and nothing changes, while funds that can simply be
+        re-sourced from another eligible pool are reclaimable.
+        """
+        with self.db.transaction() as conn:
+            pool = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+                ).fetchone(),
+                "funding_pool",
+                pool_id,
+            )
+            if payload.amount > pool["balance"]:
+                raise conflict(
+                    "withdrawal_exceeds_balance",
+                    "cannot withdraw more than the pool's balance",
+                    pool_id=pool_id,
+                    balance=pool["balance"],
+                    amount=payload.amount,
+                )
+            at = _now()
+            conn.execute(
+                "UPDATE funding_pools SET balance = balance - ?, updated_at = ?"
+                " WHERE id = ?",
+                (payload.amount, at, pool_id),
+            )
+            # Tentative withdrawal: if the reduced balance leaves any
+            # in-flight guarantee uncovered the conflict rolls it back and
+            # the original arrangement is untouched.
+            allocation, deficit = self._solve_active(conn)
+            if deficit != 0:
+                raise conflict(
+                    "withdrawal_breaks_guarantees",
+                    "the withdrawal would break in-flight funding guarantees;"
+                    " nothing was withdrawn",
+                    pool_id=pool_id,
+                    amount=payload.amount,
+                    deficit=deficit,
+                )
+            self._store_sources(conn, allocation, at)
+            conn.execute(
+                "INSERT INTO funding_entries"
+                " (pool_id, amount, kind, ref_kind, ref_id, note, created_at)"
+                " VALUES (?, ?, 'withdraw', NULL, NULL, ?, ?)",
+                (pool_id, -payload.amount, payload.note, at),
+            )
+            _event(
+                conn,
+                "funding_pool",
+                pool_id,
+                "withdrawn",
+                {"amount": payload.amount, "note": payload.note},
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+            ).fetchone()
+            return self._pool_out(conn, row)
+
+    def set_funding_pool_projects(
+        self, pool_id: int, payload: models.FundingPoolProjectsIn
+    ) -> models.FundingPoolOut:
+        """Replace a pool's eligible projects without breaking guarantees."""
+        with self.db.transaction() as conn:
+            _row_or_404(
+                conn.execute(
+                    "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+                ).fetchone(),
+                "funding_pool",
+                pool_id,
+            )
+            self._require_projects(conn, payload.project_ids)
+            at = _now()
+            conn.execute(
+                "DELETE FROM funding_pool_projects WHERE pool_id = ?", (pool_id,)
+            )
+            for project_id in payload.project_ids:
+                conn.execute(
+                    "INSERT INTO funding_pool_projects"
+                    " (pool_id, project_id, created_at) VALUES (?, ?, ?)",
+                    (pool_id, project_id, at),
+                )
+            allocation, deficit = self._solve_active(conn)
+            if deficit != 0:
+                raise conflict(
+                    "eligibility_breaks_guarantees",
+                    "the new project set would leave an in-flight guarantee"
+                    " uncovered; nothing was changed",
+                    pool_id=pool_id,
+                    deficit=deficit,
+                )
+            self._store_sources(conn, allocation, at)
+            _event(
+                conn,
+                "funding_pool",
+                pool_id,
+                "projects_updated",
+                {"project_ids": payload.project_ids},
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM funding_pools WHERE id = ?", (pool_id,)
+            ).fetchone()
+            return self._pool_out(conn, row)
+
+    # ------------------------------------------------------- funding: producer
+
+    def set_batch_budget(
+        self, batch_id: int, payload: models.BatchBudgetIn
+    ) -> models.BatchBudgetOut:
+        """Cap a pending batch's total cost for the next dispatch.
+
+        An already-dispatched (running) batch keeps its frozen promise: only a
+        still-pending (`queued` / `failed`) batch can take a new cap.
+        """
+        with self.db.transaction() as conn:
+            batch = _row_or_404(
+                conn.execute(
+                    "SELECT * FROM batches WHERE id = ?", (batch_id,)
+                ).fetchone(),
+                "batch",
+                batch_id,
+            )
+            if batch["status"] not in ("queued", "failed"):
+                raise conflict(
+                    "batch_not_pending",
+                    "only a pending (queued or failed) batch can be budgeted",
+                    batch_id=batch_id,
+                    status=batch["status"],
+                )
+            at = _now()
+            conn.execute(
+                "INSERT INTO batch_budgets (batch_id, cost_limit, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(batch_id) DO UPDATE SET"
+                " cost_limit = excluded.cost_limit, updated_at = excluded.updated_at",
+                (batch_id, payload.cost_limit, at, at),
+            )
+            _event(
+                conn,
+                "batch",
+                batch_id,
+                "budget_set",
+                {"cost_limit": payload.cost_limit},
+                at,
+            )
+            row = conn.execute(
+                "SELECT * FROM batch_budgets WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+            return models.BatchBudgetOut(
+                batch_id=row["batch_id"],
+                cost_limit=row["cost_limit"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+
+    def get_batch_budget(self, batch_id: int) -> models.BatchBudgetOut:
+        with self.db.transaction() as conn:
+            _row_or_404(
+                conn.execute(
+                    "SELECT id FROM batches WHERE id = ?", (batch_id,)
+                ).fetchone(),
+                "batch",
+                batch_id,
+            )
+            row = self._batch_budget(conn, batch_id)
+            if row is None:
+                raise not_found("batch_budget", batch_id)
+            return models.BatchBudgetOut(
+                batch_id=row["batch_id"],
+                cost_limit=row["cost_limit"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+
+    # ------------------------------------------------------- funding: queries
+
+    def dispatch_funding_sources(
+        self, dispatch_id: int
+    ) -> list[models.FundingSourceOut]:
+        """Where a dispatch's promise (or actual charge) is sourced from.
+
+        Hedged guarantees return their current held sources; settled
+        dispatches return their recorded deductions (which are frozen).
+        """
+        with self.db.transaction() as conn:
+            _row_or_404(
+                conn.execute(
+                    "SELECT id FROM dispatches WHERE id = ?", (dispatch_id,)
+                ).fetchone(),
+                "dispatch",
+                dispatch_id,
+            )
+            held = conn.execute(
+                "SELECT s.pool_id, p.name AS pool_name, s.project_id, s.amount"
+                " FROM dispatch_funding_sources s"
+                " JOIN funding_pools p ON p.id = s.pool_id"
+                " WHERE s.dispatch_id = ? ORDER BY s.project_id, s.pool_id",
+                (dispatch_id,),
+            ).fetchall()
+            if held:
+                return [
+                    models.FundingSourceOut(
+                        pool_id=row["pool_id"],
+                        pool_name=row["pool_name"],
+                        project_id=row["project_id"],
+                        amount=row["amount"],
+                    )
+                    for row in held
+                ]
+            actual = conn.execute(
+                "SELECT dd.pool_id, p.name AS pool_name, dd.project_id, dd.amount"
+                " FROM funding_deductions dd"
+                " JOIN funding_pools p ON p.id = dd.pool_id"
+                " WHERE dd.dispatch_id = ? ORDER BY dd.project_id, dd.pool_id",
+                (dispatch_id,),
+            ).fetchall()
+            return [
+                models.FundingSourceOut(
+                    pool_id=row["pool_id"],
+                    pool_name=row["pool_name"],
+                    project_id=row["project_id"],
+                    amount=row["amount"],
+                )
+                for row in actual
+            ]
+
+    def funding_deductions(
+        self,
+        pool_id: int | None = None,
+        project_id: int | None = None,
+        dispatch_id: int | None = None,
+    ) -> list[models.FundingDeductionOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if pool_id is not None:
+            clauses.append("dd.pool_id = ?")
+            params.append(pool_id)
+        if project_id is not None:
+            clauses.append("dd.project_id = ?")
+            params.append(project_id)
+        if dispatch_id is not None:
+            clauses.append("dd.dispatch_id = ?")
+            params.append(dispatch_id)
+        sql = (
+            "SELECT dd.*, p.name AS pool_name, d.batch_id"
+            " FROM funding_deductions dd"
+            " JOIN funding_pools p ON p.id = dd.pool_id"
+            " JOIN dispatches d ON d.id = dd.dispatch_id"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY dd.id"
+        with self.db.transaction() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [
+                models.FundingDeductionOut(
+                    deduction_id=row["id"],
+                    pool_id=row["pool_id"],
+                    pool_name=row["pool_name"],
+                    dispatch_id=row["dispatch_id"],
+                    batch_id=row["batch_id"],
+                    project_id=row["project_id"],
+                    demand_id=row["demand_id"],
+                    receipt_id=row["receipt_id"],
+                    amount=row["amount"],
+                    created_at=row["created_at"],
+                )
+                for row in rows
+            ]
+
+    def funding_guarantees(
+        self,
+        state: str | None = None,
+        project_id: int | None = None,
+        dispatch_id: int | None = None,
+    ) -> list[models.GuaranteeOut]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state is not None:
+            clauses.append("g.state = ?")
+            params.append(state)
+        if project_id is not None:
+            clauses.append("g.project_id = ?")
+            params.append(project_id)
+        if dispatch_id is not None:
+            clauses.append("g.dispatch_id = ?")
+            params.append(dispatch_id)
+        sql = (
+            "SELECT g.*, d.batch_id FROM funding_guarantees g"
+            " JOIN dispatches d ON d.id = g.dispatch_id"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY g.dispatch_id, g.project_id"
+        with self.db.transaction() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [
+                models.GuaranteeOut(
+                    guarantee_id=row["id"],
+                    dispatch_id=row["dispatch_id"],
+                    batch_id=row["batch_id"],
+                    project_id=row["project_id"],
+                    amount=row["amount"],
+                    state=row["state"],
+                    created_at=row["created_at"],
+                    updated_at=row["updated_at"],
+                )
+                for row in rows
+            ]
+
+    def funding_entries(
+        self, pool_id: int | None = None
+    ) -> list[models.FundingEntryOut]:
+        sql = "SELECT * FROM funding_entries"
+        params: tuple[Any, ...] = ()
+        if pool_id is not None:
+            sql += " WHERE pool_id = ?"
+            params = (pool_id,)
+        sql += " ORDER BY id"
+        with self.db.transaction() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [
+                models.FundingEntryOut(
+                    entry_id=row["id"],
+                    pool_id=row["pool_id"],
+                    amount=row["amount"],
+                    kind=row["kind"],
+                    ref_kind=row["ref_kind"],
+                    ref_id=row["ref_id"],
+                    note=row["note"],
+                    created_at=row["created_at"],
+                )
+                for row in rows
+            ]
+
+    def dispatch_budget(self, dispatch_id: int) -> models.DispatchBudgetOut | None:
+        """The cost limit frozen into a dispatch (``None`` if uncapped)."""
+        with self.db.transaction() as conn:
+            _row_or_404(
+                conn.execute(
+                    "SELECT id FROM dispatches WHERE id = ?", (dispatch_id,)
+                ).fetchone(),
+                "dispatch",
+                dispatch_id,
+            )
+            row = conn.execute(
+                "SELECT * FROM dispatch_budgets WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return models.DispatchBudgetOut(
+                dispatch_id=row["dispatch_id"],
+                cost_limit=row["cost_limit"],
+                created_at=row["created_at"],
+            )

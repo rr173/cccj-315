@@ -9,6 +9,7 @@ app/
   main.py       FastAPI 应用工厂 / lifespan / 错误处理
   routes.py     REST 路由（前缀 /api/v1）
   service.py    调度与计费核心逻辑（所有写操作在一个事务内串行化）
+  funding.py    纯整数资金担保求解（二部图最大流，无副作用）
   review.py     送审单 / 合成工序核心逻辑（同一事务封装，可与作废联动）
   models.py     Pydantic 请求 / 响应模型
   db.py         SQLite 连接与 BEGIN IMMEDIATE 事务封装
@@ -230,6 +231,113 @@ pytest
 - 全部状态（送审单、有效尝试、回执、产物、送审包）落 SQLite，重启保留；
   帧交付、费用与班次预约规则均未改动。
 
+## 开工前预算担保（Funding Pools）
+
+财务按项目登记**资金池**，制片在派发前给批次**核定总费用上限**。核定批次只有
+在各资金池余额能够**同时**担保它和所有未结的应付上限时才允许开工，成功回执后
+按实际费用实扣。未核定的批次完全沿用原规则，不接触资金池、不产生担保、不扣款。
+
+### 概念
+
+| 概念 | 含义 |
+| --- | --- |
+| pool（资金池） | 财务登记的一个整数分（cent）余额，可资助**一组指定项目** |
+| pool project | 资金池可资助的项目登记（未登记的项目不能从该池取钱） |
+| pool entry | 资金池余额台账：`credit`(+)、`withdraw`(-)、`charge`(-)，只追加不改写 |
+| batch budget（核定上限） | 制片给**待派批次**设置的本次总费用上限 |
+| dispatch budget | 派发时冻结下来的上限副本（同一批次的历次派发各有一份） |
+| guarantee（担保） | 派发冻结的一个「项目 → 最高应付额」承诺，状态 `held` / `charged` / `released` |
+| funding source | 某笔担保当前由哪个（些）池承担多少；未实扣前可整体重解 |
+| deduction（实扣） | 成功回执时某个池实际扣掉的一笔钱，带 dispatch / project / receipt 来源，写入后不可改 |
+
+上限与担保额都按现有分账规则拆：**均分，余数按项目编号升序发给最前的项目**。
+例如上限 10 由 4 个项目承担 → 3、3、2、2。
+
+### 资金池（财务）
+
+- `POST /funding-pools` 注册 `{name, balance, project_ids}`：初始余额与可资助项目，
+  空项目列表表示**不能资助任何项目**；重复名字 409（`funding_pool_name_taken`）。
+- `POST /funding-pools/{id}/credit` 追加额度 `{amount>0}`。
+- `POST /funding-pools/{id}/withdraw` 撤回额度 `{amount>0}`。撤回**不能破坏已有担保**：
+  服务会对撤回后的余额重解全部在途担保，只要还有一个担保解不出来就整体回滚
+  （`withdrawal_breaks_guarantees`），什么都不改。若某笔担保能从**另一个合格池**
+  重新承担，则允许撤回并把来源挪过去。
+- `PUT /funding-pools/{id}/projects` 整体替换可资助项目；若会让在途担保失去
+  合格池同样整体拒绝（`eligibility_breaks_guarantees`）。
+- `GET /funding-pools/{id}` 返回余额、在途担保（`held`）、可用额度
+  （`balance - held`，恒 ≥ 0）以及该池当前承担的逐笔担保；
+  `GET /funding-pools/{id}/entries` 返回余额台账。
+
+**同一项目可由多个池共同承担，但同一分钱不能重复担保**：担保是一个全局的
+二部图运输问题（项目需求 ← 合格池容量），每次新增 / 释放担保都对「全部在途
+担保」重新求解；求解可行才落库，不可行则整笔派发回滚。求解是纯粹的整数
+最大流（`app/funding.py`），有随机化对拍测试确保结果与穷举一致。
+
+### 制片：核定上限
+
+`PUT /batches/{id}/budget` 设 `{cost_limit>=0}`，仅对**待派（queued / failed）**
+批次有效；已在派的批次不改动它已冻结的担保（409 `batch_not_pending`）。
+`GET /batches/{id}/budget` 查待派批次的当前上限；`GET /dispatches/{id}/budget`
+查某次派发冻结的上限副本（未核定返回 404 `dispatch_uncapped`）。
+改上限只影响**下一次**派发；失败重派沿用（新的）核定上限，但按**新的承担项目**
+重新冻结并重新判断是否付得起。
+
+### 领取与担保
+
+- **普通领取** `POST /worker/claims`：按批号顺序找最早的待派批次；若该批次已
+  核定且当前池子**担保不足，就跳过它**继续看下一个，仍拿不到则 204。被跳过的
+  批次保持 `queued`，等财务补额或换批后再领取即可。
+- **工位预约** `POST /reservations/{id}/claim`：预约**只保证容量，不提前担保费用**。
+  在预订的**起始格**内若担保不足会返回 409 `funding_insufficient`，但**预约保持
+  `confirmed` 不动**，补足经费后在同一格重试即可领取；没在起始格领上仍按原规则
+  判 `missed`。预约成功领取后产生普通 dispatch，冻结承担集合与担保。
+- 派发成功会让新担保与所有在途担保一起被重解并存下具体来源；
+  `GET /dispatches/{id}/funding` 返回该派发**当前**担保来源。
+- **加入已派发的计算**（`POST /dispatches/{id}/attempts`）与**取消等待**都不改动
+  已冻结的担保集合；取消后该批次的担保照样保留到回执或作废。
+
+### 回执与实扣
+
+- **成功回执**用 `charged` 按原规则分账，从各项目**冻结时选定的来源**中实扣：
+  逐池减少余额、写 `funding_deductions` 与 `funding_entries(charge)`，把本次担保
+  置 `charged` 并移出在途集合，**不影响其他在途批次的保证**。担保只是承诺，未实扣
+  前不占余额；余额若因补额而变化，重解会自动调整后续来源。
+- **超出上限的回执**（`charged > 冻结上限`）直接 409 `receipt_exceeds_budget`：
+  **不落回执、不扣款、不结束本次工作**，dispatch 仍 `active`，可在上限内重报；
+  同一份超限回执重送仍是同样的 409。
+- **同一有效回执重送**（同 `idempotency_key` 且同 outcome / charged）返回原文并标
+  `duplicate: true`，**不重复扣款**；换 key 再报成功、失败后再成功、旧 attempt
+  迟到的回执都按原有规则 409。`(dispatch, project, pool)` 唯一索引兜底防重扣。
+- **免费复用**的结果不占经费：直接生成 `ready` 需求、`charged = 0`，不触资金池。
+- **明确失败 / 预约超时**：dispatch 作废，担保置 `released` 释放并立即重解剩余
+  在途担保；重派时沿用核定上限、按新承担项目重新判断。迟到的成功回执一律 409，
+  不会扣款。
+
+### 查询与一致性
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /funding-pools` | 资金池列表（含可资助项目） |
+| `GET /funding-pools/{id}` | 余额、在途担保额 `held`、可用 `available`、逐笔在途担保 |
+| `GET /funding-pools/{id}/entries` | 该池的 credit / withdraw / charge 流水 |
+| `GET /batches/{id}/budget` | 待派批次的核定上限 |
+| `GET /dispatches/{id}/budget` | 该派发冻结的上限副本 |
+| `GET /dispatches/{id}/funding` | 该派发担保 / 实扣的逐池来源（池名与金额） |
+| `GET /funding-guarantees?state=&project_id=&dispatch_id=` | 全部担保记录（`held`/`charged`/`released`） |
+| `GET /funding-deductions?pool_id=&project_id=&dispatch_id=` | 每笔实扣的来源、金额、receipt |
+
+`GET /projects/{id}/charges` 的既有分账台账完全不变；实扣只额外记录「这笔钱从哪个
+池出」，两套账可以按 `dispatch_id` / `receipt_id` 对上。
+
+- 资金变动（credit / withdraw / 改项目）、领取、结算与班次超时全部在
+  `BEGIN IMMEDIATE` 单连接串行事务内完成：撤回额度与领取 / 结算竞争时，要么
+  撤回成功并重解来源，要么整体回滚，永远不会有担保失去覆盖。
+- 派发前先做一次不改状态的可行性检查，再在同一事务内冻结并重解；两步都在
+  同一把锁内，因此「检查通过」与「落库」之间不会被插入别的资金变动。
+- 所有余额、台账、担保、实扣、上限与已作废 / 已结算的历史都落 SQLite，服务
+  重启后完整保留；重启后仍是同一事务串行执行，不会改写旧账。旧结构一律只追加
+  新表，**不改动任何既有数据**。
+
 ## 主要接口
 
 ```
@@ -267,6 +375,20 @@ GET  /api/v1/reservations/{id}               预约详情（工位、时段、�
 POST /api/v1/reservations/{id}/claim         工位在起始格领取 {workstation}
 GET  /api/v1/batches/{id}/reservation        该批次的有效预约（无则 404）
 
+POST   /api/v1/funding-pools                       登记资金池 {name, balance, project_ids}
+GET    /api/v1/funding-pools                       资金池列表
+GET    /api/v1/funding-pools/{id}                  余额 / 在途担保 / 可用 / 逐笔担保
+POST   /api/v1/funding-pools/{id}/credit           追加额度 {amount>0}
+POST   /api/v1/funding-pools/{id}/withdraw         撤回额度 {amount>0}（破坏担保则 409）
+PUT    /api/v1/funding-pools/{id}/projects         替换可资助项目（破坏担保则 409）
+GET    /api/v1/funding-pools/{id}/entries          余额台账流水
+PUT    /api/v1/batches/{id}/budget                 核定待派批次总费用上限 {cost_limit}
+GET    /api/v1/batches/{id}/budget                 待派批次当前上限
+GET    /api/v1/dispatches/{id}/budget              该派发冻结的上限副本（未核定 404）
+GET    /api/v1/dispatches/{id}/funding             该派发担保 / 实扣的逐池来源
+GET    /api/v1/funding-guarantees                  担保记录（state / project_id / dispatch_id 过滤）
+GET    /api/v1/funding-deductions                  实扣记录（pool_id / project_id / dispatch_id 过滤）
+
 POST /api/v1/review-orders                            创建送审单 {project_id, sources, operations, final_operation}
 GET  /api/v1/review-orders                            送审单列表（project_id / status 过滤）
 GET  /api/v1/review-orders/{id}                       送审单详情（工序状态、输入、当前产物）
@@ -288,6 +410,7 @@ POST /api/v1/compositing/attempts/{id}/receipts       合成回执 {worker, outc
   求解并落库，不可行则整体回滚，因此不会出现双占或半生效的安排。
 - 数据库层面兜底：每帧一个活结果、每 dispatch 一条成功回执、
   每项目每帧一个有效需求、每 (dispatch, project) 一条计费、
+  每 (dispatch, project, pool) 一条实扣、每 (dispatch, project) 一条担保、
   每批次一个有效预约、同时最多一个未收班的班次、每道合成工序最多一个有效
   尝试、每条送审单最多一个送审包、每条合成尝试的幂等键唯一。
 - 并发领取不会拿到同一个 batch；并发回执只会记一次账；推进时隙与回执竞争
@@ -295,13 +418,21 @@ POST /api/v1/compositing/attempts/{id}/receipts       合成回执 {worker, outc
 - 送审单的领取、回执、换源、作废联动与发布同样走单连接串行事务：换源 / 作废
   与回执竞争时迟到回执 409，失效产物不会重新参与合成；发布与换源 / 作废竞争
   时要么整体发布成功（快照一致），要么整体拒绝，不会出现混用新旧产物的包。
+- 预算担保的可行性检查、存款 / 撤回 / 改项目、派发冻结与结算都在同一
+  串行事务里：每一次写出担保都先把「全部在途担保 + 本次」重解一遍，不可行则
+  整笔回滚，因此任何时刻都不会出现两笔担保共用同一分钱或某笔担保失去覆盖。
 
 ## 测试
 
 ```
-pytest            # 105 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
+pytest            # 143 个用例：合并、晚加入、失败重派、冻结集合、多尝试竞争、
                   # 幂等重送、作废、免费复用、查询、并发竞争、
                   # 班次/工位/预约全生命周期、排程可行性、错过/超时/释放、
                   # 重启持久化、预约与推进/回执并发，以及送审单的图校验、
-                  # 领取/回执幂等、换源与作废传播、发布快照、并发竞争与重启持久化
+                  # 领取/回执幂等、换源与作废传播、发布快照、并发竞争与重启持久化；
+                  # 另有预算担保：资金池登记 / 补撤额 / 改项目、核定上限、
+                  # 担保不足跳过、多池共担不重复计钱、撤回 / 改项目不破坏担保、
+                  # 实扣与来源、超限回执、幂等不重扣、免费复用不占经费、
+                  # 失败 / 超时释放、重派按新承担项目、预约补额后领取、
+                  # 资金变动 / 领取 / 结算并发与重启持久化
 ```

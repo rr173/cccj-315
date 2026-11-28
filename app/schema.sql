@@ -531,3 +531,137 @@ CREATE TABLE IF NOT EXISTS review_packages (
     snapshot          TEXT    NOT NULL,
     created_at        TEXT    NOT NULL
 );
+
+-- ---------------------------------------------------------------------------
+-- Funding pools and pre-dispatch budget guarantees.
+--
+-- A *funding pool* holds an integer cents balance contributed by finance and
+-- may be registered to finance only an explicit set of projects.  A producer
+-- may set an overall cost limit on a still-pending batch; when such a batch is
+-- dispatched the limit is split across that dispatch's frozen payer projects
+-- with the ordinary equal-share rule, giving one maximum payable amount per
+-- project.
+--
+-- The pooled guarantees are a global transportation problem: every in-flight
+-- (not yet charged or released) dispatch guarantee must be simultaneously
+-- coverable by eligible pool balances.  Nothing is deducted until a success
+-- receipt is accepted, so the assignment may be re-solved (moving earlier
+-- guarantees between pools) whenever a guarantee enters or leaves, or when a
+-- withdrawal / eligibility change is requested.  This is what lets finance
+-- reclaim unused capacity without breaking an already guaranteed dispatch.
+--
+-- Uncapped batches keep the exact original scheduling / charging behaviour
+-- and never touch these tables.
+-- status (funding_guarantees.state):
+--   held     - a live promise; part of the active guarantee set
+--   charged  - settled by a success receipt; the money left the pools
+--   released - the dispatch failed / timed out; the promise is gone
+CREATE TABLE IF NOT EXISTS funding_pools (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    balance     INTEGER NOT NULL CHECK (balance >= 0),
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL
+);
+
+-- Projects a pool is allowed to finance.  Empty registration = no project.
+CREATE TABLE IF NOT EXISTS funding_pool_projects (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_id    INTEGER NOT NULL REFERENCES funding_pools(id),
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    created_at TEXT    NOT NULL,
+    UNIQUE (pool_id, project_id)
+);
+
+-- Append-only balance ledger for a pool: + credit, - withdrawal, - charge.
+CREATE TABLE IF NOT EXISTS funding_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_id    INTEGER NOT NULL REFERENCES funding_pools(id),
+    amount     INTEGER NOT NULL,
+    kind       TEXT    NOT NULL,
+    ref_kind   TEXT,
+    ref_id     INTEGER,
+    note       TEXT,
+    created_at TEXT    NOT NULL,
+    CHECK (kind IN ('credit', 'withdraw', 'charge')),
+    CHECK ((kind = 'credit' AND amount > 0)
+        OR (kind IN ('withdraw', 'charge') AND amount < 0))
+);
+
+CREATE INDEX IF NOT EXISTS idx_funding_entries_pool
+    ON funding_entries(pool_id, id);
+
+-- The producer-set cost ceiling of a pending batch.  Only batches with a row
+-- here participate in funding guarantees.  The limit may be changed while the
+-- batch is still pending; each dispatch freezes its own copy.
+CREATE TABLE IF NOT EXISTS batch_budgets (
+    batch_id   INTEGER PRIMARY KEY REFERENCES batches(id),
+    cost_limit INTEGER NOT NULL CHECK (cost_limit >= 0),
+    created_at TEXT    NOT NULL,
+    updated_at TEXT    NOT NULL
+);
+
+-- Cost ceiling frozen into one dispatch (so later retries use a fresh copy
+-- but never move an already running dispatch's ceiling).
+CREATE TABLE IF NOT EXISTS dispatch_budgets (
+    dispatch_id INTEGER PRIMARY KEY REFERENCES dispatches(id),
+    cost_limit  INTEGER NOT NULL CHECK (cost_limit >= 0),
+    created_at  TEXT    NOT NULL
+);
+
+-- One maximum payable amount per payer project of a dispatch.  The amount is
+-- the project's share of the frozen cost limit under the normal equal-split
+-- rule.  `state` gates whether it still contributes to the active guarantee.
+CREATE TABLE IF NOT EXISTS funding_guarantees (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id),
+    project_id  INTEGER NOT NULL REFERENCES projects(id),
+    amount      INTEGER NOT NULL CHECK (amount >= 0),
+    state       TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL,
+    updated_at  TEXT    NOT NULL,
+    UNIQUE (dispatch_id, project_id),
+    CHECK (state IN ('held', 'charged', 'released'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_funding_guarantees_state
+    ON funding_guarantees(state, dispatch_id);
+CREATE INDEX IF NOT EXISTS idx_funding_guarantees_project
+    ON funding_guarantees(project_id, state);
+
+-- Which pool(s) back one held guarantee.  Rewritten as a whole whenever the
+-- active guarantee set is re-solved; frozen once the guarantee is charged or
+-- released (historical rows are never edited).
+CREATE TABLE IF NOT EXISTS dispatch_funding_sources (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id),
+    project_id  INTEGER NOT NULL REFERENCES projects(id),
+    pool_id     INTEGER NOT NULL REFERENCES funding_pools(id),
+    amount      INTEGER NOT NULL CHECK (amount >= 0),
+    created_at  TEXT    NOT NULL,
+    UNIQUE (dispatch_id, project_id, pool_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatch_funding_sources_pool
+    ON dispatch_funding_sources(pool_id, dispatch_id);
+
+-- One actual deduction from one pool for one settled payer.  Append-only
+-- evidence of where a real charge came from; never rewritten.
+CREATE TABLE IF NOT EXISTS funding_deductions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_id     INTEGER NOT NULL REFERENCES funding_pools(id),
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id),
+    project_id  INTEGER NOT NULL REFERENCES projects(id),
+    demand_id   INTEGER NOT NULL REFERENCES demands(id),
+    receipt_id  INTEGER NOT NULL REFERENCES receipts(id),
+    amount      INTEGER NOT NULL CHECK (amount > 0),
+    created_at  TEXT    NOT NULL,
+    UNIQUE (dispatch_id, project_id, pool_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_funding_deductions_pool
+    ON funding_deductions(pool_id, id);
+CREATE INDEX IF NOT EXISTS idx_funding_deductions_dispatch
+    ON funding_deductions(dispatch_id, id);
+CREATE INDEX IF NOT EXISTS idx_funding_deductions_project
+    ON funding_deductions(project_id, id);
